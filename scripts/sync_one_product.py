@@ -8,8 +8,8 @@ import requests
 from dotenv import load_dotenv
 
 
-QUERY = """
-query GetProduct($id: ID!) {
+PRODUCT_QUERY = """
+query GetProduct($id: ID!, $first: Int!, $after: String) {
   product(id: $id) {
     id
     title
@@ -19,7 +19,7 @@ query GetProduct($id: ID!) {
     status
     tags
     updatedAt
-    variants(first: 10) {
+    variants(first: $first, after: $after) {
       nodes {
         id
         title
@@ -33,14 +33,31 @@ query GetProduct($id: ID!) {
       }
       pageInfo {
         hasNextPage
+        endCursor
       }
     }
   }
 }
 """
 
+CATALOG_QUERY = """
+query GetCatalogPage($first: Int!, $after: String) {
+  products(first: $first, after: $after, sortKey: ID) {
+    nodes {
+      id
+      title
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+  }
+}
+"""
 
-def fetch_product(session, product_id):
+
+def shopify_connection(session):
+    """Get the GraphQL URL and request headers for one read operation."""
     shop = os.environ["SHOPIFY_SHOP"]
     shop_url = f"https://{shop}.myshopify.com"
 
@@ -55,12 +72,17 @@ def fetch_product(session, product_id):
         timeout=20,
     )
     token.raise_for_status()
-
-    # The token authorizes the catalog query.
-    response = session.post(
+    return (
         f"{shop_url}/admin/api/2026-10/graphql.json",
-        headers={"X-Shopify-Access-Token": token.json()["access_token"]},
-        json={"query": QUERY, "variables": {"id": product_id}},
+        {"X-Shopify-Access-Token": token.json()["access_token"]},
+    )
+
+
+def query_shopify(session, url, headers, query, variables):
+    response = session.post(
+        url,
+        headers=headers,
+        json={"query": query, "variables": variables},
         timeout=20,
     )
     response.raise_for_status()
@@ -69,12 +91,59 @@ def fetch_product(session, product_id):
     payload = response.json()
     if payload.get("errors"):
         raise ValueError(f"Shopify GraphQL errors: {payload['errors']}")
-    product = payload["data"]["product"]
-    if product is None or product["variants"]["pageInfo"]["hasNextPage"]:
-        raise ValueError(
-            "Product missing or its variants exceed the sample query limit."
+    return payload["data"]
+
+
+def next_cursor(connection, seen):
+    if not connection["pageInfo"]["hasNextPage"]:
+        return None
+
+    # A missing or repeated cursor would prevent the loop from advancing.
+    cursor = connection["pageInfo"]["endCursor"]
+    if not cursor or cursor in seen:
+        raise ValueError("Shopify returned no new cursor for the next page.")
+    seen.add(cursor)
+    return cursor
+
+
+def iter_catalog_products(session, *, page_size=50):
+    """Yield product IDs and titles in Shopify catalog order."""
+    url, headers = shopify_connection(session)
+    cursor = None
+    seen = set()
+    while True:
+        data = query_shopify(
+            session, url, headers, CATALOG_QUERY,
+            {"first": page_size, "after": cursor},
         )
-    return product
+        connection = data["products"]
+        yield from connection["nodes"]
+        cursor = next_cursor(connection, seen)
+        if cursor is None:
+            return
+
+
+def fetch_product(session, product_id, *, page_size=50):
+    """Return one product with all variant pages collected under nodes."""
+    url, headers = shopify_connection(session)
+    cursor = None
+    seen = set()
+    variants = []
+    while True:
+        data = query_shopify(
+            session, url, headers, PRODUCT_QUERY,
+            {"id": product_id, "first": page_size, "after": cursor},
+        )
+        product = data["product"]
+        if product is None:
+            raise ValueError(f"Shopify product {product_id} was not found.")
+
+        connection = product["variants"]
+        variants.extend(connection["nodes"])
+        cursor = next_cursor(connection, seen)
+        if cursor is None:
+            connection["nodes"] = variants
+            return product
 
 
 def upsert(session, url, key, fields, *, typecast=False):
@@ -194,12 +263,17 @@ def main():
                 "Shopify Inventory Item ID": inventory_item.get("id"),
             })
         if variant_fields:
-            records = upsert(
-                airtable,
-                f"{base_url}/{quote(variant_table['id'])}",
-                "Shopify Variant ID",
-                variant_fields,
-            )
+            variants_url = f"{base_url}/{quote(variant_table['id'])}"
+            records = []
+
+            # Airtable accepts up to ten records per batch write.
+            for offset in range(0, len(variant_fields), 10):
+                records.extend(upsert(
+                    airtable,
+                    variants_url,
+                    "Shopify Variant ID",
+                    variant_fields[offset:offset + 10],
+                ))
 
             # Confirm the response contains all expected variants and links.
             expected = {variant["id"] for variant in variants}

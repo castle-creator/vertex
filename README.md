@@ -72,12 +72,12 @@ prints the variant count. Add `--apply` to write to Airtable.
 ```
 
 The write reports created and matched records and verifies the variant
-links in Airtable's response. If Shopify reports more than ten variants
-for the product, the script stops before writing.
+links in Airtable's response. It reads all available variant pages before
+writing, then sends variants in Airtable batches of up to ten records.
 
 ## Roadmap
 
-- Catalog and variant pagination for full backfills
+- Full catalog backfills using paginated Shopify product and variant reads
 - Durable sync state, retries, and reconciliation with PostgreSQL
 - Shopify webhook intake with FastAPI
 - Approved Airtable-to-Shopify updates
