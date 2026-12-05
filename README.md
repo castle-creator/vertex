@@ -1,7 +1,7 @@
 # Vertex
 
 Vertex is a Python integration that mirrors Shopify product data into
-Airtable. The current milestone is a manually run, single-product sync.
+Airtable. Run it manually for one product or for a full catalog backfill.
 It reads Shopify Admin GraphQL version `2026-10` and writes linked
 `Products` and `Variants` records through Airtable's REST API.
 
@@ -61,23 +61,47 @@ Replace `YOUR_PRODUCT_ID` with the numeric ID from a Shopify Admin product
 URL or a full Shopify product GID such as `gid://shopify/Product/123`.
 
 ```powershell
-.\vertexenv\Scripts\python.exe scripts/sync_one_product.py YOUR_PRODUCT_ID
+.\vertexenv\Scripts\python.exe scripts/sync_catalog.py YOUR_PRODUCT_ID
 ```
 
-This reads the product from Shopify, checks the destination schema, and
-prints the variant count. Add `--apply` to write to Airtable.
+This reads Shopify and Airtable and previews the product and its variants.
+The report shows whether the product is missing, up to date, out of date,
+or has duplicate IDs. It lists changed fields and missing variants.
+Add `--apply` to write to Airtable.
 
 ```powershell
-.\vertexenv\Scripts\python.exe scripts/sync_one_product.py YOUR_PRODUCT_ID --apply
+.\vertexenv\Scripts\python.exe scripts/sync_catalog.py YOUR_PRODUCT_ID --apply
 ```
 
-The write reports created and matched records and verifies the variant
+The write reports created records, changed fields with their before and
+after values, and matches whose fields stayed the same. The before values
+come from the Airtable read at the start of the run. It verifies the variant
 links in Airtable's response. It reads all available variant pages before
 writing, then sends variants in Airtable batches of up to ten records.
 
+## Run a catalog backfill
+
+Run the read-only preview first. It reads both Airtable tables and
+compares each Shopify product and its variants with their matching rows.
+It also reports Shopify statuses that would block an Airtable write.
+
+```powershell
+.\vertexenv\Scripts\python.exe scripts/sync_catalog.py --catalog
+```
+
+Adding `--apply` upserts every selected product and its current variants,
+including records the preview reported as up to date. The command stops on a
+failure. Earlier writes can already be present. After resolving the error,
+rerun the command to match existing rows by Shopify ID and fill in missing
+rows. The backfill performs upserts only. Removal of stale destination
+records is a future reconciliation feature.
+
+```powershell
+.\vertexenv\Scripts\python.exe scripts/sync_catalog.py --catalog --apply
+```
+
 ## Roadmap
 
-- Full catalog backfills using paginated Shopify product and variant reads
 - Durable sync state, retries, and reconciliation with PostgreSQL
 - Shopify webhook intake with FastAPI
 - Approved Airtable-to-Shopify updates
