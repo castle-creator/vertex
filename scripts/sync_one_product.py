@@ -1,4 +1,4 @@
-"""Mirror Selling Plans Ski Wax and its variants into Airtable."""
+"""Mirror one Shopify product and its variants into Airtable."""
 
 import argparse
 import os
@@ -8,7 +8,6 @@ import requests
 from dotenv import load_dotenv
 
 
-PRODUCT_ID = "gid://shopify/Product/15461401592053"
 QUERY = """
 query GetProduct($id: ID!) {
   product(id: $id) {
@@ -41,7 +40,7 @@ query GetProduct($id: ID!) {
 """
 
 
-def fetch_product(session):
+def fetch_product(session, product_id):
     shop = os.environ["SHOPIFY_SHOP"]
     shop_url = f"https://{shop}.myshopify.com"
 
@@ -61,7 +60,7 @@ def fetch_product(session):
     response = session.post(
         f"{shop_url}/admin/api/2026-10/graphql.json",
         headers={"X-Shopify-Access-Token": token.json()["access_token"]},
-        json={"query": QUERY, "variables": {"id": PRODUCT_ID}},
+        json={"query": QUERY, "variables": {"id": product_id}},
         timeout=20,
     )
     response.raise_for_status()
@@ -100,13 +99,27 @@ def upsert(session, url, key, fields, *, typecast=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("product_id", help="Shopify product GID or numeric ID")
     parser.add_argument(
         "--apply", action="store_true", help="Write records to Airtable"
     )
     args = parser.parse_args()
+    product_id = args.product_id
+    if product_id.isascii() and product_id.isdecimal():
+        product_id = f"gid://shopify/Product/{product_id}"
+
+    prefix = "gid://shopify/Product/"
+    numeric_id = product_id.removeprefix(prefix)
+    if (
+        not product_id.startswith(prefix)
+        or not numeric_id.isascii()
+        or not numeric_id.isdecimal()
+    ):
+        parser.error("product_id must be a numeric ID or Shopify product GID")
+
     load_dotenv()
     with requests.Session() as shopify, requests.Session() as airtable:
-        product = fetch_product(shopify)
+        product = fetch_product(shopify, product_id)
         variants = product["variants"]["nodes"]
         print(f"Shopify: {product['title']}, {len(variants)} variants")
 
