@@ -1,0 +1,83 @@
+# Vertex
+
+Vertex is a Python integration that mirrors Shopify product data into
+Airtable. The current milestone is a manually run, single-product sync.
+It reads Shopify Admin GraphQL version `2026-10` and writes linked
+`Products` and `Variants` records through Airtable's REST API.
+
+The sync matches records by Shopify product and variant IDs. Airtable
+creates missing records and updates existing matches. Vertex writes the
+product first, then uses its Airtable record ID to link each variant.
+Repeat runs resend the mapped fields.
+
+## Setup
+
+Use Python 3.13 and run these commands from the repository root in PowerShell.
+
+```powershell
+python -m venv vertexenv
+.\vertexenv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+```
+
+Fill in the local `.env` file.
+
+| Variable | Value |
+|---|---|
+| `SHOPIFY_SHOP` | Permanent shop subdomain, without `.myshopify.com` |
+| `SHOPIFY_CLIENT_ID` | Shopify app client ID |
+| `SHOPIFY_CLIENT_SECRET` | Shopify app client secret |
+| `AIRTABLE_TOKEN` | Airtable personal access token for the destination base |
+| `AIRTABLE_BASE_ID` | Destination Airtable base ID |
+
+Use a Shopify app and store in the same organization for the client
+credentials flow. The app needs access to read products and inventory.
+The Airtable token needs access to the base, schema read, and record read
+and write permissions for the full sync. Keep credentials in `.env`.
+
+### Airtable tables
+
+Create the following tables and fields. The script looks up table IDs
+from their names. Field names must match the names below.
+
+| Table | Field type | Fields |
+|---|---|---|
+| Products | Single line text | Product Title (primary), Shopify Product ID, Handle, Vendor, Product Type |
+| Products | Single select | Shopify Status, with choices matching the Shopify statuses to sync |
+| Products | Multiple select | Tags |
+| Products | Date with time | Shopify Updated At |
+| Variants | Single line text | Variant Name (primary), Shopify Variant ID, SKU, Shopify Inventory Item ID |
+| Variants | Number | Price, Available Quantity |
+| Variants | Checkbox | Inventory Tracked |
+| Variants | Link to another record | Product, linked to the Products table |
+
+Name the reciprocal linked field on Products `Variants`. A product can
+link to multiple variants. The product upsert enables Airtable typecasting
+for Tags, which can add missing select choices when permitted.
+
+## Run a single-product sync
+
+Replace `YOUR_PRODUCT_ID` with the numeric ID from a Shopify Admin product
+URL or a full Shopify product GID such as `gid://shopify/Product/123`.
+
+```powershell
+.\vertexenv\Scripts\python.exe scripts/sync_one_product.py YOUR_PRODUCT_ID
+```
+
+This reads the product from Shopify, checks the destination schema, and
+prints the variant count. Add `--apply` to write to Airtable.
+
+```powershell
+.\vertexenv\Scripts\python.exe scripts/sync_one_product.py YOUR_PRODUCT_ID --apply
+```
+
+The write reports created and matched records and verifies the variant
+links in Airtable's response. If Shopify reports more than ten variants
+for the product, the script stops before writing.
+
+## Roadmap
+
+- Catalog and variant pagination for full backfills
+- Durable sync state, retries, and reconciliation with PostgreSQL
+- Shopify webhook intake with FastAPI
+- Approved Airtable-to-Shopify updates
