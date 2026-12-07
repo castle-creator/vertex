@@ -100,6 +100,26 @@ records is a future reconciliation feature.
 .\vertexenv\Scripts\python.exe scripts/sync_catalog.py --catalog --apply
 ```
 
+## Check PostgreSQL connectivity
+
+Set `DATABASE_URL` in the ignored local `.env`. For a local PostgreSQL
+instance, use a URL of this form:
+
+```dotenv
+DATABASE_URL=postgresql+psycopg://vertex_app:ENCODED_PASSWORD@localhost:5432/vertex_sync
+```
+
+Use your actual host and port and URL-encode reserved characters in the
+password. Then run:
+
+```powershell
+.\vertexenv\Scripts\python.exe scripts/check_database.py
+```
+
+The check prints the database, active role, and whether it can create
+objects in the `public` schema. It runs a read-only SELECT. The catalog sync
+still runs independently of PostgreSQL.
+
 ## Roadmap
 
 - Durable sync state, retries, and reconciliation with PostgreSQL
