@@ -125,3 +125,20 @@ still runs independently of PostgreSQL.
 - Durable sync state, retries, and reconciliation with PostgreSQL
 - Shopify webhook intake with FastAPI
 - Approved Airtable-to-Shopify updates
+
+## Generate the initial database migration
+
+The SQLAlchemy model defines a `sync_attempts` table for product sync
+history. The current CLI does not write attempts yet. After configuring
+`DATABASE_URL` for the dedicated Vertex database and installing the
+requirements, generate the initial revision from the repository root:
+
+```powershell
+.\vertexenv\Scripts\python.exe -m alembic revision --autogenerate -m "Create sync attempts"
+```
+
+Review the generated file in `migrations/versions/` before upgrading.
+For an empty database, the revision should create `sync_attempts` and
+its product ID index. Alembic generates a candidate revision from the
+live schema and the model metadata, so the database URL determines
+what it compares.
