@@ -2,13 +2,27 @@
 
 import argparse
 import os
+import sys
+from contextlib import ExitStack
 from datetime import datetime
+from pathlib import Path
 from time import sleep
 from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
+from sqlalchemy.exc import SQLAlchemyError
 
+# Allow repo-root imports when this script runs directly.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.check_database import create_database_engine
+from src.vertex.sync_attempts import (
+    AirtableWriteOutcomeUnknown,
+    SyncAttemptError,
+    record_sync_attempt,
+)
 
 PRODUCT_QUERY = """
 query GetProduct($id: ID!, $first: Int!, $after: String) {
@@ -151,31 +165,126 @@ def fetch_product(session, product_id, *, page_size=50, auth=None):
 
 
 def upsert(
-    session, url, key, fields, *, typecast=False, airtable_before_by_id=None
+    airtable_session,
+    table_url,
+    shopify_id_field,
+    rows_to_upsert,
+    *,
+    typecast=False,
+    airtable_before_by_id=None,
 ):
-    """PATCH an Airtable batch by Shopify ID and return the saved rows."""
+    """PATCH an Airtable batch by Shopify ID.
+
+    Args:
+        airtable_session: Authenticated requests session for Airtable.
+        table_url: Airtable record endpoint for the destination table.
+        shopify_id_field: Destination column used to match existing rows.
+        rows_to_upsert: One column-value dictionary per row to write.
+        typecast: Allow Airtable to convert values to destination types.
+        airtable_before_by_id: Initial Airtable fields keyed by record ID,
+            or None to omit before-and-after reporting.
+
+    Returns:
+        The saved Airtable records returned by the batch request.
+
+    Raises:
+        requests.HTTPError: Airtable rejected the request.
+        ValueError: Airtable reported partial success.
+        AirtableWriteOutcomeUnknown: The response did not confirm the
+            complete batch.
+    """
     # Pace this process. Other clients still share the base limit.
     sleep(0.25)
 
     # A Shopify ID lets Airtable match or create the destination record.
-    response = session.patch(
-        url,
-        json={
-            "performUpsert": {"fieldsToMergeOn": [key]},
-            "records": [{"fields": row} for row in fields],
-            "typecast": typecast,
-        },
-        timeout=20,
-    )
+    try:
+        response = airtable_session.patch(
+            table_url,
+            json={
+                "performUpsert": {"fieldsToMergeOn": [shopify_id_field]},
+                "records": [{"fields": row} for row in rows_to_upsert],
+                "typecast": typecast,
+            },
+            timeout=20,
+        )
+    except requests.ConnectTimeout:
+        # A timeout establishing the connection precedes the PATCH.
+        raise
+    except (
+        requests.Timeout,
+        requests.ConnectionError,
+        requests.exceptions.ChunkedEncodingError,
+        requests.exceptions.ContentDecodingError,
+    ) as error:
+        # An interrupted connection or response can hide a saved write.
+        raise AirtableWriteOutcomeUnknown(
+            f"Airtable PATCH for {shopify_id_field} has no confirmed "
+            f"response ({type(error).__name__})."
+        ) from error
+
+    # A timeout or server error leaves the write outcome uncertain.
+    if response.status_code == 408 or response.status_code >= 500:
+        raise AirtableWriteOutcomeUnknown(
+            f"Airtable PATCH for {shopify_id_field} returned "
+            f"HTTP {response.status_code}."
+        )
+
+    # Other HTTP errors report that Airtable rejected the request.
     response.raise_for_status()
-    result = response.json()
+
+    # A successful HTTP status still needs a readable upsert result.
+    try:
+        airtable_result = response.json()
+    except requests.JSONDecodeError as error:
+        raise AirtableWriteOutcomeUnknown(
+            f"Airtable PATCH for {shopify_id_field} returned invalid JSON."
+        ) from error
+
+    response_keys = ("createdRecords", "updatedRecords", "records")
+    if not isinstance(airtable_result, dict) or any(
+        not isinstance(airtable_result.get(name), list)
+        for name in response_keys
+    ):
+        raise AirtableWriteOutcomeUnknown(
+            f"Airtable PATCH for {shopify_id_field} returned an incomplete "
+            "result."
+        )
+
+    # Details can report a partial write or an issue with returned data.
+    response_details = airtable_result.get("details")
+    if response_details:
+        if (
+            isinstance(response_details, dict)
+            and response_details.get("message") == "partialSuccess"
+        ):
+            raise ValueError(
+                f"Airtable PATCH for {shopify_id_field} only partially "
+                "succeeded."
+            )
+        raise AirtableWriteOutcomeUnknown(
+            f"Airtable PATCH for {shopify_id_field} reported an issue "
+            "in response details and could not confirm the batch."
+        )
+
+    # Compare the number of rows sent with the number Airtable returned.
+    saved_records = airtable_result["records"]
+    if len(saved_records) != len(rows_to_upsert):
+        raise AirtableWriteOutcomeUnknown(
+            f"Airtable PATCH for {shopify_id_field} returned "
+            f"{len(saved_records)} of {len(rows_to_upsert)} submitted rows."
+        )
+
     print(
-        f"{key}: {len(result['createdRecords'])} created, "
-        f"{len(result['updatedRecords'])} matched"
+        f"{shopify_id_field}: "
+        f"{len(airtable_result['createdRecords'])} created, "
+        f"{len(airtable_result['updatedRecords'])} matched"
     )
     if airtable_before_by_id is not None:
-        report_upsert_changes(result, key, fields, airtable_before_by_id)
-    return result["records"]
+        report_upsert_changes(
+            airtable_result, shopify_id_field, rows_to_upsert,
+            airtable_before_by_id,
+        )
+    return saved_records
 
 
 def load_airtable_destination(airtable):
@@ -293,14 +402,25 @@ def changed_fields(expected, actual):
     return changes
 
 
-def report_upsert_changes(result, key, submitted_rows, airtable_before_by_id):
-    """Print changes for records confirmed by an Airtable PATCH."""
-    created_ids = set(result["createdRecords"])
-    submitted_by_shopify_id = {row[key]: row for row in submitted_rows}
-    for airtable_row in result["records"]:
+def report_upsert_changes(
+    airtable_result, shopify_id_field, submitted_rows, airtable_before_by_id
+):
+    """Print changes for records confirmed by an Airtable PATCH.
+
+    Args:
+        airtable_result: Parsed upsert result, including created record IDs.
+        shopify_id_field: Airtable column used to match rows by Shopify ID.
+        submitted_rows: Column-value dictionaries sent in the PATCH.
+        airtable_before_by_id: Initial Airtable fields keyed by record ID.
+    """
+    created_ids = set(airtable_result["createdRecords"])
+    submitted_by_shopify_id = {
+        row[shopify_id_field]: row for row in submitted_rows
+    }
+    for airtable_row in airtable_result["records"]:
         airtable_id = airtable_row["id"]
         airtable_fields_after = airtable_row["fields"]
-        shopify_id = airtable_fields_after[key]
+        shopify_id = airtable_fields_after[shopify_id_field]
         label = f"{shopify_id} ({airtable_id})"
         if airtable_id in created_ids:
             print(f"  Created {label}")
@@ -402,15 +522,29 @@ def preview_product(
 
 
 def sync_product(
-    airtable, destination, product, *, apply=False, airtable_before_by_id=None
+    airtable,
+    destination,
+    shopify_product,
+    *,
+    apply=False,
+    airtable_before_by_id=None,
 ):
     """Validate product status and optionally upsert linked Airtable rows.
 
     The parent can remain saved if a later variant write fails.
+
+    Args:
+        airtable: Authenticated requests session for Airtable.
+        destination: Product URL, variant URL, and accepted status values
+            returned by load_airtable_destination().
+        shopify_product: Shopify product with all variants fetched.
+        apply: Send Airtable writes after validating the product status.
+        airtable_before_by_id: Initial Airtable fields keyed by record ID,
+            or None to omit before-and-after reporting.
     """
     products_url, variants_url, statuses = destination
-    variants = product["variants"]["nodes"]
-    status = product["status"]
+    variants = shopify_product["variants"]["nodes"]
+    status = shopify_product["status"]
     if status not in statuses:
         raise ValueError(f"Shopify status {status} is absent in Airtable.")
     if not apply:
@@ -421,7 +555,7 @@ def sync_product(
         airtable,
         products_url,
         "Shopify Product ID",
-        [map_product_fields(product)],
+        [map_product_fields(shopify_product)],
         typecast=True,
         airtable_before_by_id=airtable_before_by_id,
     )
@@ -482,7 +616,13 @@ def main():
         product_id = f"{prefix}{numeric_id}"
 
     load_dotenv()
-    with requests.Session() as shopify, requests.Session() as airtable:
+    with ExitStack() as resources:
+        shopify = resources.enter_context(requests.Session())
+        airtable = resources.enter_context(requests.Session())
+        engine = create_database_engine() if args.apply else None
+        if engine is not None:
+            resources.callback(engine.dispose)
+
         # Snapshot Airtable for preview and write reports.
         destination = load_airtable_destination(airtable)
         products_url, variants_url, _ = destination
@@ -520,10 +660,17 @@ def main():
             summary = f"Shopify: {shopify_product['title']}, {count} variants"
             if args.apply:
                 print(summary)
-                sync_product(
-                    airtable, destination, shopify_product,
-                    apply=True, airtable_before_by_id=airtable_before_by_id,
-                )
+                shopify_id = shopify_product["id"]
+                with record_sync_attempt(engine, shopify_id) as attempt_id:
+                    print(f"Sync attempt {attempt_id}")
+                    sync_product(
+                        airtable,
+                        destination,
+                        shopify_product,
+                        apply=True,
+                        airtable_before_by_id=airtable_before_by_id,
+                    )
+                print(f"Sync attempt {attempt_id} succeeded.")
             else:
                 status, details = preview_product(
                     shopify_product,
@@ -559,5 +706,12 @@ if __name__ == "__main__":
         raise SystemExit(
             f"API connection failed: {type(error).__name__}"
         ) from None
-    except (KeyError, ValueError) as error:
+    except SQLAlchemyError as error:
+        raise SystemExit(
+            f"Database setup failed ({type(error).__name__}). "
+            "Check DATABASE_URL."
+        ) from None
+    except (
+        AirtableWriteOutcomeUnknown, SyncAttemptError, KeyError, ValueError
+    ) as error:
         raise SystemExit(str(error)) from None

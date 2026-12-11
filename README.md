@@ -32,7 +32,7 @@ Fill in the local `.env` file.
 | `SHOPIFY_CLIENT_SECRET` | Shopify app client secret |
 | `AIRTABLE_TOKEN` | Airtable personal access token for the destination base |
 | `AIRTABLE_BASE_ID` | Destination Airtable base ID |
-| `DATABASE_URL` | PostgreSQL URL for database checks and migrations |
+| `DATABASE_URL` | PostgreSQL URL for apply, database checks, and migrations |
 
 Use a Shopify app and store in the same organization for the client
 credentials flow. The app needs access to read products and inventory.
@@ -71,13 +71,16 @@ URL or a full Shopify product GID such as `gid://shopify/Product/123`.
 This reads Shopify and Airtable and previews the product and its variants.
 The report shows whether the product is missing, up to date, out of date,
 or has duplicate IDs. It lists changed fields and missing variants.
-Add `--apply` to write to Airtable.
+Before using `--apply`, [configure PostgreSQL](#check-postgresql-connectivity)
+and [apply the committed migrations](#apply-the-database-migrations).
+Preview works without a database connection.
 
 ```powershell
 .\vertexenv\Scripts\python.exe scripts/sync_catalog.py YOUR_PRODUCT_ID --apply
 ```
 
-The write reports created records, changed fields with their before and
+The write records a PostgreSQL attempt per product and prints its ID.
+It reports created records, changed fields with their before and
 after values, and matches whose fields stayed the same. The before values
 come from the Airtable read at the start of the run. It verifies the variant
 links in Airtable's response. It reads all available variant pages before
@@ -121,8 +124,7 @@ password. Then run:
 ```
 
 The check prints the database, active role, and whether it can create
-objects in the `public` schema. It runs a read-only SELECT. The catalog sync
-still runs independently of PostgreSQL.
+objects in the `public` schema. It runs a read-only SELECT.
 
 ## Apply the database migrations
 
@@ -135,17 +137,29 @@ database, apply the committed migrations from the repository root:
 
 The initial revision creates `sync_attempts` and its Shopify product ID
 index. Alembic tracks the applied revision in `alembic_version`.
-The current catalog CLI does not write attempts yet.
+Apply mode requires this schema and commits a running attempt before
+sending an Airtable PATCH. It records the outcome in a separate
+transaction. Check the attempt ID in PostgreSQL if the run stops after
+an error. A stopped process can leave its last committed state
+as `running`.
 
 ## Verify the setup
 
 A read-only catalog preview checks Shopify and Airtable connectivity and
 shows which records differ. The PostgreSQL check above verifies the
 database connection and the migration role's schema permission. These
-checks use the configured services. An automated test suite is planned.
+checks use the configured services. Run the automated attempt tests
+from the repository root:
+
+```powershell
+.\vertexenv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+These tests use in-memory SQLite and a simulated Airtable client. Verify
+the PostgreSQL and Airtable integration with a separate live apply.
 
 ## Roadmap
 
-- Durable sync state, retries, and reconciliation with PostgreSQL
+- Durable record mappings, retries, and reconciliation
 - Shopify webhook intake with FastAPI
 - Approved Airtable-to-Shopify updates

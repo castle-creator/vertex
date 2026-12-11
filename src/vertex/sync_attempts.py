@@ -1,0 +1,109 @@
+"""Persist the outcome of one product's Airtable sync."""
+
+from contextlib import contextmanager
+
+import requests
+from sqlalchemy import func, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from src.vertex.models import SyncAttempt
+
+
+class AirtableWriteOutcomeUnknown(RuntimeError):
+    """A write may have reached Airtable without a conclusive response."""
+
+
+class SyncAttemptError(RuntimeError):
+    """Vertex could not save the attempt or its outcome."""
+
+
+def start_sync_attempt(engine, shopify_product_id):
+    """Commit a running attempt before any remote write.
+
+    Args:
+        engine: SQLAlchemy engine for the Vertex database.
+        shopify_product_id: Global Shopify ID of the product being synced.
+
+    Returns:
+        The committed PostgreSQL attempt ID.
+    """
+    try:
+        with Session(engine) as session, session.begin():
+            attempt = SyncAttempt(shopify_product_id=shopify_product_id)
+            session.add(attempt)
+            session.flush()
+            attempt_id = attempt.id
+    except SQLAlchemyError as error:
+        raise SyncAttemptError(
+            f"Could not record the sync attempt for {shopify_product_id}. "
+            "Check DATABASE_URL and the applied migrations."
+        ) from error
+    return attempt_id
+
+
+def finish_sync_attempt(engine, attempt_id, status, error_message=None):
+    """Commit the outcome and finish time of a running attempt.
+
+    Args:
+        engine: SQLAlchemy engine for the Vertex database.
+        attempt_id: Primary key returned by start_sync_attempt().
+        status: Terminal status allowed by the SyncAttempt model.
+        error_message: Safe diagnostic summary, or None if there is none.
+
+    Raises:
+        SyncAttemptError: The attempt is not running or cannot be updated.
+    """
+    statement = (
+        update(SyncAttempt)
+        .where(SyncAttempt.id == attempt_id, SyncAttempt.status == "running")
+        .values(
+            status=status, finished_at=func.now(), error_message=error_message
+        )
+        .returning(SyncAttempt.id)
+    )
+    try:
+        with Session(engine) as session, session.begin():
+            if session.execute(statement).scalar_one_or_none() is None:
+                raise SyncAttemptError(
+                    f"Sync attempt {attempt_id} is no longer running."
+                )
+    except SQLAlchemyError as error:
+        raise SyncAttemptError(
+            f"Could not record {status} for sync attempt {attempt_id}. "
+            "Check the attempt in PostgreSQL before retrying."
+        ) from error
+
+
+@contextmanager
+def record_sync_attempt(engine, shopify_product_id):
+    """Record both sides of a write without holding a database transaction.
+
+    Re-raise sync errors after recording their outcome. An abrupt process
+    stop leaves the last committed state for later recovery.
+
+    Args:
+        engine: SQLAlchemy engine for the Vertex database.
+        shopify_product_id: Global Shopify ID of the product being synced.
+
+    Yields:
+        The ID of the attempt committed before the with-block begins.
+    """
+    attempt_id = start_sync_attempt(engine, shopify_product_id)
+    try:
+        yield attempt_id
+    except AirtableWriteOutcomeUnknown as error:
+        finish_sync_attempt(engine, attempt_id, "outcome_unknown", str(error))
+        raise
+    except Exception as error:
+        # Keep response bodies and credentials out of the history.
+        message = type(error).__name__
+        if (
+            isinstance(error, requests.HTTPError)
+            and error.response is not None
+        ):
+            message = f"Airtable HTTP {error.response.status_code}"
+        finish_sync_attempt(engine, attempt_id, "failed", message)
+        raise
+    else:
+        finish_sync_attempt(engine, attempt_id, "succeeded")
