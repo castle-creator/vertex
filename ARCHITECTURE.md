@@ -1,6 +1,6 @@
 # Vertex architecture
 
-Vertex currently provides a manually invoked Shopify-to-Airtable catalog sync and a PostgreSQL schema for sync history. The catalog CLI uses Shopify and Airtable directly. Recording attempts from the CLI is the next persistence milestone.
+Vertex provides a manually invoked Shopify-to-Airtable catalog sync. Apply mode records per-product attempts in PostgreSQL. Preview only reads Shopify and Airtable.
 
 ## Components
 
@@ -10,6 +10,7 @@ Vertex currently provides a manually invoked Shopify-to-Airtable catalog sync an
 | Shopify Admin GraphQL | Supplies the store's product IDs, variants, and canonical values for the current sync direction. |
 | Airtable REST API | Stores the product and variant mirror. Returns the record IDs used to link variants to products. |
 | [Sync attempt model](src/vertex/models.py) | Defines the database record for one product sync execution and its outcome. |
+| [Attempt persistence](src/vertex/sync_attempts.py) | Commits an attempt before its Airtable writes and records the final outcome in a separate transaction. |
 | [Database connection check](scripts/check_database.py) | Provides the current SQLAlchemy engine setup and a read-only check of the configured database, login, and schema permissions. |
 | [Alembic environment](migrations/env.py) | Connects to PostgreSQL, loads model metadata for schema comparison, and applies or renders committed revisions. |
 
@@ -23,16 +24,18 @@ flowchart TD
     A --> S["Fetch Shopify product and all variant pages"]
     S --> M["Map to Airtable fields"]
     M --> P["Preview: compare and report"]
-    M --> W["Apply: upsert the Airtable product"]
+    M --> B["Apply: commit a running PostgreSQL attempt"]
+    B --> W["Upsert the Airtable product"]
     W --> V["Use the returned Airtable ID to upsert variants"]
     V --> R["Validate returned links and report changes"]
+    R --> F["Commit the attempt outcome"]
 ```
 
 **Preview.** The CLI groups Airtable rows by Shopify ID and compares them with the values apply would send. It reports missing records, drift, duplicate matching IDs, and extra linked variants. A preview performs reads only.
 
 **Apply.** The CLI checks the destination schema and product status before writing. It upserts the parent by Shopify product ID, then upserts the variants by Shopify variant ID in batches of up to ten. The parent record ID goes into each variant's Airtable link field. The CLI verifies the links in Airtable's responses and stops on errors. Its before-and-after report compares the initial Airtable read with the response to each write. A concurrent edit can affect what that comparison shows.
 
-**Database schema.** The committed Alembic revision creates the `sync_attempts` table and a non-unique index on Shopify product ID. The CLI does not yet populate it. The planned flow commits a running attempt before an Airtable write and records the outcome in a second PostgreSQL transaction. A stopped process can leave an attempt unresolved. The eventual recovery flow must preserve that uncertainty.
+**Attempt history.** The CLI commits a `running` row after fetching the product and before applying its writes. If the insert cannot commit, apply stops before that product's first PATCH. A second PostgreSQL transaction records `succeeded`, `failed`, or `outcome_unknown`. A known failure can follow a partial write. An inconclusive PATCH response can leave the remote outcome unknown. If the process stops before finalization, the last committed state remains `running`. Recovery and explicit interruption marking are future work.
 
 ## Invariants and boundaries
 
@@ -41,6 +44,7 @@ flowchart TD
 - Each variant page must be fetched before writing that product. Each expected Airtable variant must reference the Airtable parent returned by the product upsert.
 - Repeating the same set-value upsert with a unique match converges on the same records and mapped values. The CLI still sends requests for matched rows. This property does not deduplicate webhook deliveries.
 - A successful Airtable write survives a later error in Vertex. A PostgreSQL rollback cannot undo it. The current sync does not delete stale rows or remove extra links.
+- No PostgreSQL transaction stays open during the Airtable writes. An attempt whose outcome was already recorded cannot be finalized again.
 - The attempt schema permits multiple rows for a Shopify product. A running row has no finish time. A recorded outcome has a finish time.
 
 ## Design decisions
