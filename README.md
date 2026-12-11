@@ -10,6 +10,9 @@ creates missing records and updates existing matches. Vertex writes the
 product first, then uses its Airtable record ID to link each variant.
 Repeat runs resend the mapped fields.
 
+See [Architecture](ARCHITECTURE.md) for the component map, data flows,
+and design decisions.
+
 ## Setup
 
 Use Python 3.13 and run these commands from the repository root in PowerShell.
@@ -29,6 +32,7 @@ Fill in the local `.env` file.
 | `SHOPIFY_CLIENT_SECRET` | Shopify app client secret |
 | `AIRTABLE_TOKEN` | Airtable personal access token for the destination base |
 | `AIRTABLE_BASE_ID` | Destination Airtable base ID |
+| `DATABASE_URL` | PostgreSQL URL for database checks and migrations |
 
 Use a Shopify app and store in the same organization for the client
 credentials flow. The app needs access to read products and inventory.
@@ -120,25 +124,28 @@ The check prints the database, active role, and whether it can create
 objects in the `public` schema. It runs a read-only SELECT. The catalog sync
 still runs independently of PostgreSQL.
 
+## Apply the database migrations
+
+After confirming that `DATABASE_URL` points to the dedicated Vertex
+database, apply the committed migrations from the repository root:
+
+```powershell
+.\vertexenv\Scripts\python.exe -m alembic upgrade head
+```
+
+The initial revision creates `sync_attempts` and its Shopify product ID
+index. Alembic tracks the applied revision in `alembic_version`.
+The current catalog CLI does not write attempts yet.
+
+## Verify the setup
+
+A read-only catalog preview checks Shopify and Airtable connectivity and
+shows which records differ. The PostgreSQL check above verifies the
+database connection and the migration role's schema permission. These
+checks use the configured services. An automated test suite is planned.
+
 ## Roadmap
 
 - Durable sync state, retries, and reconciliation with PostgreSQL
 - Shopify webhook intake with FastAPI
 - Approved Airtable-to-Shopify updates
-
-## Generate the initial database migration
-
-The SQLAlchemy model defines a `sync_attempts` table for product sync
-history. The current CLI does not write attempts yet. After configuring
-`DATABASE_URL` for the dedicated Vertex database and installing the
-requirements, generate the initial revision from the repository root:
-
-```powershell
-.\vertexenv\Scripts\python.exe -m alembic revision --autogenerate -m "Create sync attempts"
-```
-
-Review the generated file in `migrations/versions/` before upgrading.
-For an empty database, the revision should create `sync_attempts` and
-its product ID index. Alembic generates a candidate revision from the
-live schema and the model metadata, so the database URL determines
-what it compares.

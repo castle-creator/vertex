@@ -102,7 +102,7 @@ def next_cursor(connection, seen):
     if not connection["pageInfo"]["hasNextPage"]:
         return None
 
-    # A missing or repeated cursor would prevent the loop from advancing.
+    # Reject missing or repeated cursors to avoid re-reading a page.
     cursor = connection["pageInfo"]["endCursor"]
     if not cursor or cursor in seen:
         raise ValueError("Shopify returned no new cursor for the next page.")
@@ -153,11 +153,11 @@ def fetch_product(session, product_id, *, page_size=50, auth=None):
 def upsert(
     session, url, key, fields, *, typecast=False, airtable_before_by_id=None
 ):
-    """Write one Airtable batch matched by an external ID field."""
-    # Space sequential writes below Airtable's per-base request limit.
+    """PATCH an Airtable batch by Shopify ID and return the saved rows."""
+    # Pace this process. Other clients still share the base limit.
     sleep(0.25)
 
-    # Match by Shopify ID. Wrap each field dict in an Airtable record.
+    # A Shopify ID lets Airtable match or create the destination record.
     response = session.patch(
         url,
         json={
@@ -343,6 +343,8 @@ def preview_product(
         shopify_product_id, []
     )
     shopify_variants = shopify_product["variants"]["nodes"]
+
+    # Report ambiguous matches before comparing any record values.
     duplicate_ids = [
         variant["id"] for variant in shopify_variants
         if len(airtable_variants_by_shopify_id.get(variant["id"], [])) > 1
@@ -363,6 +365,7 @@ def preview_product(
             details.append(f"Existing variants to update and link: {existing}")
         return "NOT IN AIRTABLE", details
 
+    # Compare the parent and variants using the same fields as apply.
     airtable_product_row = matching_product_rows[0]
     details = []
     changes = changed_fields(
@@ -387,6 +390,7 @@ def preview_product(
         if changes:
             details.append(f"Variant {label}: {', '.join(changes)}")
 
+    # Surface stale links that an upsert will leave in place.
     extra_links = set(airtable_product_row["fields"].get("Variants", []))
     extra_links -= current_variant_row_ids
     if extra_links:
@@ -400,7 +404,10 @@ def preview_product(
 def sync_product(
     airtable, destination, product, *, apply=False, airtable_before_by_id=None
 ):
-    """Validate a product and optionally upsert it with its variants."""
+    """Validate product status and optionally upsert linked Airtable rows.
+
+    The parent can remain saved if a later variant write fails.
+    """
     products_url, variants_url, statuses = destination
     variants = product["variants"]["nodes"]
     status = product["status"]
@@ -453,6 +460,7 @@ def sync_product(
 
 def main():
     """Run a single-product or catalog preview or sync."""
+    # Normalize the input before opening API sessions.
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument(
@@ -475,6 +483,7 @@ def main():
 
     load_dotenv()
     with requests.Session() as shopify, requests.Session() as airtable:
+        # Snapshot Airtable for preview and write reports.
         destination = load_airtable_destination(airtable)
         products_url, variants_url, _ = destination
         airtable_products_by_shopify_id = index_airtable_records(
@@ -494,12 +503,15 @@ def main():
                         airtable_before_by_id[airtable_row["id"]] = (
                             airtable_row["fields"]
                         )
+
+        # Reuse one Shopify token across discovery and product fetches.
         auth = shopify_connection(shopify)
         if args.catalog:
             shopify_targets = iter_catalog_products(shopify, auth=auth)
         else:
             shopify_targets = [{"id": product_id}]
 
+        # Process each target and print its preview or write result.
         completed = 0
         for item in shopify_targets:
             print(f"Processing {item['id']}")

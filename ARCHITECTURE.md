@@ -1,0 +1,62 @@
+# Vertex architecture
+
+Vertex currently provides a manually invoked Shopify-to-Airtable catalog sync and a PostgreSQL schema for sync history. The catalog CLI uses Shopify and Airtable directly. Recording attempts from the CLI is the next persistence milestone.
+
+## Components
+
+| Component | Responsibility |
+|---|---|
+| [Catalog CLI](scripts/sync_catalog.py) | Selects one product or the entire catalog. Reads Shopify and Airtable, maps source data, and previews or applies the sync. |
+| Shopify Admin GraphQL | Supplies the store's product IDs, variants, and canonical values for the current sync direction. |
+| Airtable REST API | Stores the product and variant mirror. Returns the record IDs used to link variants to products. |
+| [Sync attempt model](src/vertex/models.py) | Defines the database record for one product sync execution and its outcome. |
+| [Database connection check](scripts/check_database.py) | Provides the current SQLAlchemy engine setup and a read-only check of the configured database, login, and schema permissions. |
+| [Alembic environment](migrations/env.py) | Connects to PostgreSQL, loads model metadata for schema comparison, and applies or renders committed revisions. |
+
+The older API scripts under `scripts/` are manual probes. Use the commands in the [README](README.md) for normal setup and operation.
+
+## Data flows
+
+```mermaid
+flowchart TD
+    C["CLI: select product or catalog"] --> A["Read Airtable schema and rows"]
+    A --> S["Fetch Shopify product and all variant pages"]
+    S --> M["Map to Airtable fields"]
+    M --> P["Preview: compare and report"]
+    M --> W["Apply: upsert the Airtable product"]
+    W --> V["Use the returned Airtable ID to upsert variants"]
+    V --> R["Validate returned links and report changes"]
+```
+
+**Preview.** The CLI groups Airtable rows by Shopify ID and compares them with the values apply would send. It reports missing records, drift, duplicate matching IDs, and extra linked variants. A preview performs reads only.
+
+**Apply.** The CLI checks the destination schema and product status before writing. It upserts the parent by Shopify product ID, then upserts the variants by Shopify variant ID in batches of up to ten. The parent record ID goes into each variant's Airtable link field. The CLI verifies the links in Airtable's responses and stops on errors. Its before-and-after report compares the initial Airtable read with the response to each write. A concurrent edit can affect what that comparison shows.
+
+**Database schema.** The committed Alembic revision creates the `sync_attempts` table and a non-unique index on Shopify product ID. The CLI does not yet populate it. The planned flow commits a running attempt before an Airtable write and records the outcome in a second PostgreSQL transaction. A stopped process can leave an attempt unresolved. The eventual recovery flow must preserve that uncertainty.
+
+## Invariants and boundaries
+
+- A preview never writes to Shopify, Airtable, or PostgreSQL. Airtable writes require explicit `--apply`.
+- Shopify IDs are stable external matching keys. Airtable record IDs identify the destination rows and are the values used in link fields.
+- Each variant page must be fetched before writing that product. Each expected Airtable variant must reference the Airtable parent returned by the product upsert.
+- Repeating the same set-value upsert with a unique match converges on the same records and mapped values. The CLI still sends requests for matched rows. This property does not deduplicate webhook deliveries.
+- A successful Airtable write survives a later error in Vertex. A PostgreSQL rollback cannot undo it. The current sync does not delete stale rows or remove extra links.
+- The attempt schema permits multiple rows for a Shopify product. A running row has no finish time. A recorded outcome has a finish time.
+
+## Design decisions
+
+### Match with Shopify IDs and link with Airtable IDs
+
+Product titles and SKUs can change, and an SKU can be absent. Use the Shopify global ID as the external key for each record type. Using Airtable IDs as the source matching key would require a mapping before the first import. The trade-off is that the destination must keep Shopify IDs unique within each table. Preview surfaces duplicates for review.
+
+### Separate preview from apply
+
+An operator needs to inspect missing or changed fields before sending updates. Requiring `--apply` makes the write boundary explicit while both paths use the same mapping rules. Apply reads and processes the state available in that run. An earlier preview does not reserve records or freeze either system's data.
+
+### Keep sync history in PostgreSQL
+
+The Airtable catalog is a product mirror. Its current values cannot describe each attempt or why one stopped. Store attempt history in PostgreSQL so the application can distinguish separate runs for the same product. Separate commits around remote writes avoid keeping a database transaction open across HTTP requests. The trade-off is that a crash or lost response can leave an ambiguous outcome that recovery must investigate.
+
+## Planned boundaries
+
+FastAPI will receive authenticated Shopify webhooks and register events before background processing. Event claiming, retries, reconciliation, health endpoints, and approved Airtable-to-Shopify updates are planned. The approval trigger and editable fields are open design decisions.
