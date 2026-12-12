@@ -22,11 +22,11 @@ def start_sync_attempt(engine, shopify_product_id):
     """Commit a running attempt before any remote write.
 
     Args:
-        engine: SQLAlchemy engine for the Vertex database.
-        shopify_product_id: Global Shopify ID of the product being synced.
+        engine (Engine): SQLAlchemy engine for the Vertex database.
+        shopify_product_id (str): Global Shopify ID of the product.
 
     Returns:
-        The committed PostgreSQL attempt ID.
+        int: The committed PostgreSQL attempt ID.
     """
     try:
         with Session(engine) as session, session.begin():
@@ -46,10 +46,10 @@ def finish_sync_attempt(engine, attempt_id, status, error_message=None):
     """Commit the outcome and finish time of a running attempt.
 
     Args:
-        engine: SQLAlchemy engine for the Vertex database.
-        attempt_id: Primary key returned by start_sync_attempt().
-        status: Terminal status allowed by the SyncAttempt model.
-        error_message: Safe diagnostic summary, or None if there is none.
+        engine (Engine): SQLAlchemy engine for the Vertex database.
+        attempt_id (int): Primary key returned by start_sync_attempt().
+        status (str): Terminal status allowed by the SyncAttempt model.
+        error_message (str | None): Safe diagnostic summary, if available.
 
     Raises:
         SyncAttemptError: The attempt is not running or cannot be updated.
@@ -83,11 +83,11 @@ def record_sync_attempt(engine, shopify_product_id):
     stop leaves the last committed state for later recovery.
 
     Args:
-        engine: SQLAlchemy engine for the Vertex database.
-        shopify_product_id: Global Shopify ID of the product being synced.
+        engine (Engine): SQLAlchemy engine for the Vertex database.
+        shopify_product_id (str): Global Shopify ID of the product.
 
     Yields:
-        The ID of the attempt committed before the with-block begins.
+        int: The ID of the attempt committed before the with-block begins.
     """
     attempt_id = start_sync_attempt(engine, shopify_product_id)
     try:

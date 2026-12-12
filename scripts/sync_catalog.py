@@ -176,16 +176,19 @@ def upsert(
     """PATCH an Airtable batch by Shopify ID.
 
     Args:
-        airtable_session: Authenticated requests session for Airtable.
-        table_url: Airtable record endpoint for the destination table.
-        shopify_id_field: Destination column used to match existing rows.
-        rows_to_upsert: One column-value dictionary per row to write.
-        typecast: Allow Airtable to convert values to destination types.
-        airtable_before_by_id: Initial Airtable fields keyed by record ID,
-            or None to omit before-and-after reporting.
+        airtable_session (requests.Session): Authenticated Airtable client.
+        table_url (str): Record endpoint for the destination table.
+        shopify_id_field (str): Destination column used to match rows.
+        rows_to_upsert (list[dict[str, object]]): One dict per row. Keys
+            are Airtable column names, including shopify_id_field. Values
+            are JSON-serializable cell values, such as a string, number,
+            boolean, None, or a list of record IDs for a linked field.
+        typecast (bool): Allow Airtable to convert supplied cell values.
+        airtable_before_by_id (dict[str, dict] | None): Airtable record
+            ID to initial field values, or None to omit change reporting.
 
     Returns:
-        The saved Airtable records returned by the batch request.
+        list[dict]: The saved records, each with an Airtable ID and fields.
 
     Raises:
         requests.HTTPError: Airtable rejected the request.
@@ -408,10 +411,11 @@ def report_upsert_changes(
     """Print changes for records confirmed by an Airtable PATCH.
 
     Args:
-        airtable_result: Parsed upsert result, including created record IDs.
-        shopify_id_field: Airtable column used to match rows by Shopify ID.
-        submitted_rows: Column-value dictionaries sent in the PATCH.
-        airtable_before_by_id: Initial Airtable fields keyed by record ID.
+        airtable_result (dict): Parsed upsert result with record IDs.
+        shopify_id_field (str): Airtable column used to match Shopify IDs.
+        submitted_rows (list[dict]): Fields sent for each row in the PATCH.
+        airtable_before_by_id (dict[str, dict]): Initial Airtable field
+            values keyed by Airtable record ID.
     """
     created_ids = set(airtable_result["createdRecords"])
     submitted_by_shopify_id = {
@@ -534,13 +538,13 @@ def sync_product(
     The parent can remain saved if a later variant write fails.
 
     Args:
-        airtable: Authenticated requests session for Airtable.
-        destination: Product URL, variant URL, and accepted status values
-            returned by load_airtable_destination().
-        shopify_product: Shopify product with all variants fetched.
-        apply: Send Airtable writes after validating the product status.
-        airtable_before_by_id: Initial Airtable fields keyed by record ID,
-            or None to omit before-and-after reporting.
+        airtable (requests.Session): Authenticated Airtable client.
+        destination (tuple[str, str, set[str]]): Product URL, variant URL,
+            and accepted statuses from load_airtable_destination().
+        shopify_product (dict): Shopify product with all variant nodes.
+        apply (bool): Send writes after validating the product status.
+        airtable_before_by_id (dict[str, dict] | None): Airtable record
+            ID to initial field values, or None to omit change reporting.
     """
     products_url, variants_url, statuses = destination
     variants = shopify_product["variants"]["nodes"]
