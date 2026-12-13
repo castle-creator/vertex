@@ -57,28 +57,61 @@ class SyncAttemptTests(unittest.TestCase):
         ):
             self.fail("Write work must wait for a committed attempt.")
 
-    def test_records_http_rejection_without_storing_response_body(self):
-        """A known rejection records its status and propagates the error."""
+    def test_records_http_rejection_from_structured_error(self):
+        """Save Airtable's error details and propagate the rejection."""
         airtable = Mock()
         response = requests.Response()
         response.status_code = 422
         airtable.patch.return_value = response
+        cases = (
+            (
+                b'{"error":{"type":"UNKNOWN_FIELD_NAME",'
+                b'"message":"Unknown field: Test field","other":"ignored"}}',
+                "Airtable HTTP 422 (UNKNOWN_FIELD_NAME) - "
+                "Unknown field: Test field",
+            ),
+            (
+                b'{"error":{"type":"ANOTHER_ERROR_TYPE"}}',
+                "Airtable HTTP 422 (ANOTHER_ERROR_TYPE)",
+            ),
+            (
+                b'{"error":{"message":"Detail supplied by Airtable"}}',
+                "Airtable HTTP 422 - Detail supplied by Airtable",
+            ),
+            (
+                br'{"error":{"message":"Invalid text \u0000\ud800"}}',
+                "Airtable HTTP 422 - Invalid text \ufffd?",
+            ),
+            (
+                b'{"error":{"type":[],"message":{}}}',
+                "Airtable HTTP 422",
+            ),
+            (b'{"error":"UNKNOWN_FIELD_NAME"}', "Airtable HTTP 422"),
+            (b"[]", "Airtable HTTP 422"),
+            (b"", "Airtable HTTP 422"),
+        )
 
-        with (
-            self.assertRaises(requests.HTTPError),
-            record_sync_attempt(self.engine, SHOPIFY_PRODUCT_ID) as attempt_id,
-        ):
-            upsert(
-                airtable,
-                "https://api.airtable.com/v0/test/products",
-                "Shopify Product ID",
-                [{"Shopify Product ID": SHOPIFY_PRODUCT_ID}],
-            )
+        for body, expected_message in cases:
+            with self.subTest(body=body):
+                response._content = body
+                with (
+                    self.assertRaises(requests.HTTPError) as rejection,
+                    record_sync_attempt(
+                        self.engine, SHOPIFY_PRODUCT_ID
+                    ) as attempt_id,
+                ):
+                    upsert(
+                        airtable,
+                        "https://api.airtable.com/v0/test/products",
+                        "Shopify Product ID",
+                        [{"Shopify Product ID": SHOPIFY_PRODUCT_ID}],
+                    )
 
-        attempt = self.read_attempt(attempt_id)
-        self.assertEqual(attempt.status, "failed")
-        self.assertEqual(attempt.error_message, "Airtable HTTP 422")
-        self.assertIsNotNone(attempt.finished_at)
+                attempt = self.read_attempt(attempt_id)
+                self.assertIs(rejection.exception.response, response)
+                self.assertEqual(attempt.status, "failed")
+                self.assertEqual(attempt.error_message, expected_message)
+                self.assertIsNotNone(attempt.finished_at)
 
     def test_records_unconfirmed_patch_as_unknown(self):
         """A PATCH read timeout must not imply that Airtable did not write."""

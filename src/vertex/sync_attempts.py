@@ -18,6 +18,29 @@ class SyncAttemptError(RuntimeError):
     """Vertex could not save the attempt or its outcome."""
 
 
+def _summarize_airtable_rejection(response):
+    """Summarize a requests.Response from a rejected Airtable write."""
+    summary = f"Airtable HTTP {response.status_code}"
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        return summary
+
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return summary
+
+    airtable_error_type = error.get("type")
+    airtable_error_message = error.get("message")
+    if isinstance(airtable_error_type, str) and airtable_error_type:
+        summary += f" ({airtable_error_type})"
+    if isinstance(airtable_error_message, str) and airtable_error_message:
+        summary += f" - {airtable_error_message}"
+    # PostgreSQL text requires valid UTF-8 and cannot contain NUL.
+    summary = summary.replace("\x00", "\ufffd")
+    return summary.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def start_sync_attempt(engine, shopify_product_id):
     """Commit a running attempt before any remote write.
 
@@ -96,13 +119,12 @@ def record_sync_attempt(engine, shopify_product_id):
         finish_sync_attempt(engine, attempt_id, "outcome_unknown", str(error))
         raise
     except Exception as error:
-        # Keep response bodies and credentials out of the history.
         message = type(error).__name__
         if (
             isinstance(error, requests.HTTPError)
             and error.response is not None
         ):
-            message = f"Airtable HTTP {error.response.status_code}"
+            message = _summarize_airtable_rejection(error.response)
         finish_sync_attempt(engine, attempt_id, "failed", message)
         raise
     else:

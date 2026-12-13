@@ -35,7 +35,9 @@ flowchart TD
 
 **Apply.** The CLI checks the destination schema and product status before writing. It upserts the parent by Shopify product ID, then upserts the variants by Shopify variant ID in batches of up to ten. The parent record ID goes into each variant's Airtable link field. The CLI verifies the links in Airtable's responses and stops on errors. Its before-and-after report compares the initial Airtable read with the response to each write. A concurrent edit can affect what that comparison shows.
 
-**Attempt history.** The CLI commits a `running` row after fetching the product and before applying its writes. If the insert cannot commit, apply stops before that product's first PATCH. A second PostgreSQL transaction records `succeeded`, `failed`, or `outcome_unknown`. A known failure can follow a partial write. An inconclusive PATCH response can leave the remote outcome unknown. If the process stops before finalization, the last committed state remains `running`. Recovery and explicit interruption marking are future work.
+**Attempt history.** The CLI commits a `running` row after fetching the product and before applying its writes. If the insert cannot commit, apply stops before that product's first PATCH. A second PostgreSQL transaction records `succeeded`, `failed`, or `outcome_unknown`. A known failure can follow a partial write. An inconclusive PATCH response can leave the remote outcome unknown. If the process stops before finalization, the last committed state remains `running`. The schema also allows `interrupted` for a confirmed stopped attempt. An application command to mark interruptions and manage recovery is planned.
+
+For a confirmed Airtable HTTP rejection, `error_message` includes the HTTP status and any text in the response's structured `error.type` and `error.message` fields. When those details are unavailable, the summary contains the HTTP status alone.
 
 ## Invariants and boundaries
 
