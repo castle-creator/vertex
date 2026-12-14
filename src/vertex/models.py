@@ -12,6 +12,9 @@ class Base(DeclarativeBase):
     """Collect the metadata for Vertex's database tables."""
 
 
+BLOCKING_JOB_STATUSES = ("running", "retry_pending", "recovery_pending")
+
+
 class SyncJob(Base):
     """One product refresh, with at most one queued successor."""
 
@@ -22,7 +25,8 @@ class SyncJob(Base):
             name="ck_sync_jobs_trigger_type",
         ),
         CheckConstraint(
-            "status IN ('pending', 'running', 'succeeded', 'failed')",
+            "status IN ('pending', 'running', 'succeeded', 'failed', "
+            "'retry_pending', 'recovery_pending')",
             name="ck_sync_jobs_status",
         ),
         Index(
@@ -31,6 +35,17 @@ class SyncJob(Base):
             unique=True,
             postgresql_where=text("status IN ('pending', 'running')"),
             sqlite_where=text("status IN ('pending', 'running')"),
+        ),
+        Index(
+            "uq_sync_jobs_blocking_product",
+            "shopify_product_id",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('running', 'retry_pending', 'recovery_pending')"
+            ),
+            sqlite_where=text(
+                "status IN ('running', 'retry_pending', 'recovery_pending')"
+            ),
         ),
     )
 

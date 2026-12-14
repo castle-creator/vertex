@@ -66,7 +66,7 @@ def start_sync_attempt(engine, shopify_product_id):
 
 
 def finish_sync_attempt(engine, attempt_id, status, error_message=None):
-    """Commit the outcome and finish time of a running attempt.
+    """Finish a direct CLI attempt. Queue claims use finish_sync_job().
 
     Args:
         engine (Engine): SQLAlchemy engine for the Vertex database.
@@ -75,11 +75,15 @@ def finish_sync_attempt(engine, attempt_id, status, error_message=None):
         error_message (str | None): Safe diagnostic summary, if available.
 
     Raises:
-        SyncAttemptError: The attempt is not running or cannot be updated.
+        SyncAttemptError: The attempt is linked, finished or unavailable.
     """
     statement = (
         update(SyncAttempt)
-        .where(SyncAttempt.id == attempt_id, SyncAttempt.status == "running")
+        .where(
+            SyncAttempt.id == attempt_id,
+            SyncAttempt.status == "running",
+            SyncAttempt.sync_job_id.is_(None),
+        )
         .values(
             status=status, finished_at=func.now(), error_message=error_message
         )
@@ -89,7 +93,7 @@ def finish_sync_attempt(engine, attempt_id, status, error_message=None):
         with Session(engine) as session, session.begin():
             if session.execute(statement).scalar_one_or_none() is None:
                 raise SyncAttemptError(
-                    f"Sync attempt {attempt_id} is no longer running."
+                    f"No running direct sync attempt with ID {attempt_id}."
                 )
     except SQLAlchemyError as error:
         raise SyncAttemptError(

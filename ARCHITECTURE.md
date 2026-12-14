@@ -67,9 +67,20 @@ The Airtable catalog is a product mirror. Its current values cannot describe eac
 
 [enqueue_sync_job()](src/vertex/sync_jobs.py) accepts a Shopify product GID and the first trigger (manual, webhook or scheduled). The caller owns the transaction. Concurrent requests for the same pending product return the same job ID and preserve the original trigger. A request after processing starts can create a pending successor because the running job may already have fetched Shopify data.
 
-A partial unique index on product ID and status permits one pending and one running job per product. Completed jobs remain in history. The index blocks a second running job.
+PostgreSQL permits one pending successor per product. A second partial unique index lets only one job for that product occupy any of `running`, `retry_pending` or `recovery_pending` at a time. Completed jobs remain in history.
 
-[claim_sync_job()](src/vertex/sync_jobs.py) uses PostgreSQL `FOR UPDATE SKIP LOCKED` to claim the oldest available pending job, breaking ties by ID. It skips products with a running job. The job becomes running and its linked attempt starts in one transaction. An insert failure rolls back both changes. The caller receives the job ID, attempt ID and product GID after commit, or `None` if no job is available. Shopify fetching belongs after that commit.
+[claim_sync_job()](src/vertex/sync_jobs.py) uses PostgreSQL `FOR UPDATE SKIP LOCKED` to claim the oldest available pending job, breaking ties by ID. It skips products with running work or a pending retry or recovery. The job becomes running and its linked attempt starts in one transaction. An insert failure rolls back both changes. The caller receives the job ID, attempt ID and product GID after commit, or `None` if no job is available. Shopify fetching belongs after that commit.
+
+[finish_sync_job()](src/vertex/sync_jobs.py) checks that the job and attempt are both running and match the claim's IDs and product. It records the attempt's finish time and diagnostic and updates the job in one transaction. If either guard fails, neither record changes. The direct CLI finalizer only accepts unlinked attempts.
+
+| Attempt outcome | Job status | What happens to a queued successor |
+| --- | --- | --- |
+| succeeded | succeeded | Eligible for claiming |
+| failed | failed | Eligible for claiming |
+| failed with `retryable=True` | retry_pending | Waits for the original job |
+| interrupted or outcome_unknown | recovery_pending | Waits for recovery |
+
+The caller classifies a known failure. An uncertain write cannot be marked retryable. The waiting states persist the decision only. Automatic error classification, retry scheduling and recovery are still planned.
 
 The row lock ends at commit. The running status keeps a successor waiting but cannot prove the original worker is alive. Worker execution, ownership checks and recovery are pending. The direct CLI still records unlinked attempts after fetching Shopify.
 

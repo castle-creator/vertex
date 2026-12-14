@@ -16,7 +16,10 @@ from sqlalchemy.orm import Session
 
 from scripts.check_database import create_database_engine
 from src.vertex.models import SyncAttempt, SyncJob
-from src.vertex.sync_jobs import claim_sync_job, enqueue_sync_job
+from src.vertex.sync_attempts import SyncAttemptError, finish_sync_attempt
+from src.vertex.sync_jobs import (
+    claim_sync_job, enqueue_sync_job, finish_sync_job,
+)
 
 
 PRODUCT = "gid://shopify/Product/123"
@@ -25,6 +28,9 @@ migrations = (
     import_module("migrations.versions.a0260c14a840_create_sync_jobs"),
     import_module(
         "migrations.versions.810075e70a98_link_sync_attempts_to_jobs"
+    ),
+    import_module(
+        "migrations.versions.bc0a1a64aaf5_hold_jobs_for_retry_or_recovery"
     ),
 )
 
@@ -55,6 +61,11 @@ class SyncJobTests(unittest.TestCase):
     def drop_schema(self):
         with self.engine.begin() as conn:
             self.set_path(conn)
+            # Older revisions cannot represent waiting jobs.
+            conn.execute(text(
+                f"TRUNCATE {self.schema}.sync_attempts, "
+                f"{self.schema}.sync_jobs"
+            ))
             with Operations.context(MigrationContext.configure(conn)):
                 for migration in reversed(migrations):
                     migration.downgrade()
@@ -159,3 +170,93 @@ class SyncJobTests(unittest.TestCase):
         with Session(self.worker) as session:
             self.assertEqual(session.get(SyncJob, job_id).status, "pending")
             self.assertIsNone(session.scalar(select(SyncAttempt)))
+
+    def queue_and_claim(self, product=PRODUCT):
+        with Session(self.worker) as session, session.begin():
+            enqueue_sync_job(session, product, "manual")
+        return claim_sync_job(self.worker)
+
+    def test_job_and_attempt_outcomes(self):
+        cases = [
+            ("succeeded", False, "succeeded"),
+            ("failed", False, "failed"),
+            ("failed", True, "retry_pending"),
+            ("interrupted", False, "recovery_pending"),
+            ("outcome_unknown", False, "recovery_pending"),
+        ]
+        for i, (status, retry, expected) in enumerate(cases):
+            with self.subTest(status=status, retry=retry):
+                claim = self.queue_and_claim(PRODUCT + str(i))
+                message = None if status == "succeeded" else "test error"
+                result = finish_sync_job(
+                    self.worker, claim, status, message, retryable=retry
+                )
+                self.assertEqual(result, expected)
+                with Session(self.worker) as session:
+                    job = session.get(SyncJob, claim.job_id)
+                    attempt = session.get(SyncAttempt, claim.attempt_id)
+                    self.assertEqual(job.status, expected)
+                    self.assertEqual(attempt.status, status)
+                    self.assertEqual(attempt.error_message, message)
+                    self.assertIsNotNone(attempt.finished_at)
+
+    def test_waiting_job_blocks_only_its_own_product(self):
+        for status in ("failed", "outcome_unknown"):
+            with self.subTest(status=status):
+                product = PRODUCT + ("1" if status == "failed" else "2")
+                claim = self.queue_and_claim(product)
+                with Session(self.worker) as session, session.begin():
+                    successor = enqueue_sync_job(session, product, "webhook")
+                finish_sync_job(
+                    self.worker, claim, status, retryable=status == "failed"
+                )
+                self.assertIsNone(claim_sync_job(self.worker))
+                with Session(self.worker) as session, session.begin():
+                    with self.assertRaises(IntegrityError):
+                        with session.begin_nested():
+                            job = session.get(SyncJob, successor)
+                            job.status = "running"
+                            session.flush()
+        other = self.queue_and_claim(PRODUCT)
+        self.assertEqual(other.shopify_product_id, PRODUCT)
+
+    def test_mismatched_attempt_rolls_back_job_update(self):
+        first = self.queue_and_claim()
+        second = self.queue_and_claim(PRODUCT + "4")
+        wrong = first._replace(attempt_id=second.attempt_id)
+        with self.assertRaises(SyncAttemptError):
+            finish_sync_job(self.worker, wrong, "succeeded")
+        with self.assertRaises(SyncAttemptError):
+            finish_sync_attempt(self.worker, first.attempt_id, "failed")
+        with self.assertRaises(ValueError):
+            finish_sync_job(
+                self.worker, first, "outcome_unknown", retryable=True
+            )
+        with Session(self.worker) as session:
+            for claim in (first, second):
+                job = session.get(SyncJob, claim.job_id)
+                attempt = session.get(SyncAttempt, claim.attempt_id)
+                self.assertEqual(job.status, "running")
+                self.assertEqual(attempt.status, "running")
+                self.assertIsNone(attempt.finished_at)
+
+    def test_competing_finalizers_preserve_one_consistent_result(self):
+        claim = self.queue_and_claim()
+        ready = Barrier(2)
+
+        def finish(status):
+            ready.wait(timeout=10)
+            try:
+                return finish_sync_job(self.worker, claim, status)
+            except SyncAttemptError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(finish, ["succeeded", "failed"]))
+        self.assertEqual(results.count(None), 1)
+        winner = next(status for status in results if status)
+        with Session(self.worker) as session:
+            job = session.get(SyncJob, claim.job_id)
+            attempt = session.get(SyncAttempt, claim.attempt_id)
+            self.assertEqual(job.status, winner)
+            self.assertEqual(attempt.status, winner)

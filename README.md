@@ -170,7 +170,10 @@ Remove-Item Env:VERTEX_TEST_POSTGRES
 Queue claims link attempts to jobs using `sync_attempts.sync_job_id`.
 Run migrations through head before using apply mode. Historical attempts
 and new direct CLI attempts keep a null job ID. The CLI runs without a
-queue worker. Verify Airtable integration separately with a live apply.
+queue worker. Jobs in `retry_pending` or `recovery_pending` block later
+jobs for the same product. Automatic retries and recovery are pending.
+Downgrading past this migration requires resolving waiting jobs first.
+Verify Airtable integration separately with a live apply.
 
 ## Roadmap
 

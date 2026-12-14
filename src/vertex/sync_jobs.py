@@ -1,12 +1,13 @@
-"""Queue product refreshes in PostgreSQL."""
+"""Queue, claim and finalize product refreshes in PostgreSQL."""
 
 from typing import NamedTuple
 
-from sqlalchemy import Engine, select, text
+from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
-from src.vertex.models import SyncAttempt, SyncJob
+from src.vertex.models import BLOCKING_JOB_STATUSES, SyncAttempt, SyncJob
+from src.vertex.sync_attempts import SyncAttemptError
 
 
 class JobClaim(NamedTuple):
@@ -58,15 +59,15 @@ def claim_sync_job(engine: Engine) -> JobClaim | None:
     if engine.dialect.name != "postgresql":
         raise ValueError("Job claiming requires PostgreSQL row locks.")
 
-    # A successor waits for the running job even after its row lock ends.
+    # A waiting retry or recovery still owns the product's turn.
     active = aliased(SyncJob)
-    already_running = select(active.id).where(
+    blocked = select(active.id).where(
         active.shopify_product_id == SyncJob.shopify_product_id,
-        active.status == "running",
+        active.status.in_(BLOCKING_JOB_STATUSES),
     ).exists()
     candidate = (
         select(SyncJob)
-        .where(SyncJob.status == "pending", ~already_running)
+        .where(SyncJob.status == "pending", ~blocked)
         .order_by(SyncJob.created_at, SyncJob.id)
         .limit(1)
         .with_for_update(skip_locked=True)
@@ -85,3 +86,65 @@ def claim_sync_job(engine: Engine) -> JobClaim | None:
         session.flush()
         claim = JobClaim(job.id, attempt.id, job.shopify_product_id)
     return claim
+
+
+def finish_sync_job(
+    engine: Engine,
+    claim: JobClaim,
+    attempt_status: str,
+    error_message: str | None = None,
+    *,
+    retryable: bool = False,
+) -> str:
+    """Commit an attempt outcome and return the linked job's new status.
+
+    Pass the claim returned by claim_sync_job and a safe diagnostic.
+    Only known failures may be marked retryable. Uncertain writes and
+    confirmed interruptions require recovery before another write.
+    Stale or mismatched claims raise SyncAttemptError. Database errors
+    propagate. Either failure rolls back both updates.
+    """
+    if retryable and attempt_status != "failed":
+        raise ValueError("Only a failed attempt can request a retry.")
+    if attempt_status in ("interrupted", "outcome_unknown"):
+        job_status = "recovery_pending"
+    elif attempt_status == "failed":
+        job_status = "retry_pending" if retryable else "failed"
+    elif attempt_status == "succeeded":
+        job_status = "succeeded"
+    else:
+        raise ValueError("Expected a terminal attempt status.")
+
+    finish_job = (
+        update(SyncJob)
+        .where(
+            SyncJob.id == claim.job_id,
+            SyncJob.shopify_product_id == claim.shopify_product_id,
+            SyncJob.status == "running",
+        )
+        .values(status=job_status)
+        .returning(SyncJob.id)
+    )
+    finish_attempt = (
+        update(SyncAttempt)
+        .where(
+            SyncAttempt.id == claim.attempt_id,
+            SyncAttempt.sync_job_id == claim.job_id,
+            SyncAttempt.shopify_product_id == claim.shopify_product_id,
+            SyncAttempt.status == "running",
+        )
+        .values(
+            status=attempt_status,
+            error_message=error_message,
+            finished_at=func.now(),
+        )
+        .returning(SyncAttempt.id)
+    )
+    with Session(engine) as session, session.begin():
+        if session.scalar(finish_job) is None:
+            raise SyncAttemptError(f"No matching running job {claim.job_id}.")
+        if session.scalar(finish_attempt) is None:
+            raise SyncAttemptError(
+                f"No matching running attempt {claim.attempt_id}."
+            )
+    return job_status
