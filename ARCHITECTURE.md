@@ -63,6 +63,12 @@ An operator needs to inspect missing or changed fields before sending updates. R
 
 The Airtable catalog is a product mirror. Its current values cannot describe each attempt or why one stopped. Store attempt history in PostgreSQL so the application can distinguish separate runs for the same product. Separate commits around remote writes avoid keeping a database transaction open across HTTP requests. The trade-off is that a crash or lost response can leave an ambiguous outcome that recovery must investigate.
 
+## Product job queue
+
+[enqueue_sync_job()](src/vertex/sync_jobs.py) accepts a Shopify product GID and the first trigger (manual, webhook or scheduled). The caller owns the transaction. Concurrent requests for the same pending product return the same job ID and preserve the original trigger. A request after processing starts can create a pending successor because the running job may already have fetched Shopify data.
+
+A partial unique index on product ID and status permits one pending and one running job per product. Completed jobs remain in history. The index blocks a second running job. The worker must still select eligible work and handle races before writing. The CLI does not use the queue yet. Worker ownership, attempt links and recovery remain planned.
+
 ## Planned boundaries
 
 FastAPI will receive authenticated Shopify webhooks and register events before background processing. Event claiming, retries, reconciliation, health endpoints, and approved Airtable-to-Shopify updates are planned. The approval trigger and editable fields are open design decisions.

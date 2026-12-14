@@ -155,7 +155,20 @@ from the repository root:
 .\vertexenv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-These tests use in-memory SQLite and a simulated Airtable client. Verify
+The attempt tests use in-memory SQLite and a simulated Airtable client.
+To include the job queue tests, point DATABASE_URL at a development
+PostgreSQL database where the role can create schemas. Each test creates
+a uniquely named schema, runs the queue migration and reverses it before
+dropping the schema. From PowerShell run the following.
+
+```powershell
+$env:VERTEX_TEST_POSTGRES = "1"
+.\vertexenv\Scripts\python.exe -m unittest discover -s tests -v
+Remove-Item Env:VERTEX_TEST_POSTGRES
+```
+
+The queue migration adds sync_jobs. The manual CLI still runs directly
+and records attempts without a queue worker. Verify
 the PostgreSQL and Airtable integration with a separate live apply.
 
 ## Roadmap

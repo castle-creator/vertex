@@ -2,12 +2,43 @@
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, Index, Text, func
+from sqlalchemy import CheckConstraint, DateTime, Index, Text, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
     """Collect the metadata for Vertex's database tables."""
+
+
+class SyncJob(Base):
+    """One product refresh, with at most one queued successor."""
+
+    __tablename__ = "sync_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "trigger_type IN ('manual', 'webhook', 'scheduled')",
+            name="ck_sync_jobs_trigger_type",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'succeeded', 'failed')",
+            name="ck_sync_jobs_status",
+        ),
+        Index(
+            "uq_sync_jobs_active_product_status",
+            "shopify_product_id", "status",
+            unique=True,
+            postgresql_where=text("status IN ('pending', 'running')"),
+            sqlite_where=text("status IN ('pending', 'running')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    shopify_product_id: Mapped[str] = mapped_column(Text)
+    trigger_type: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default="pending")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
 
 class SyncAttempt(Base):
