@@ -20,6 +20,7 @@ if not __package__:
 from scripts.check_database import create_database_engine
 from src.vertex.sync_attempts import (
     AirtableWriteOutcomeUnknown,
+    ShopifyGraphQLError,
     SyncAttemptError,
     record_sync_attempt,
 )
@@ -73,7 +74,11 @@ query GetCatalogPage($first: Int!, $after: String) {
 
 
 def shopify_connection(session):
-    """Get the GraphQL URL and request headers for one read operation."""
+    """Get the GraphQL URL and request headers for one read operation.
+
+    Args:
+        session (requests.Session): Shopify HTTP client.
+    """
     shop = os.environ["SHOPIFY_SHOP"]
     shop_url = f"https://{shop}.myshopify.com"
 
@@ -95,7 +100,15 @@ def shopify_connection(session):
 
 
 def query_shopify(session, url, headers, query, variables):
-    """Execute a GraphQL query and return its data."""
+    """Execute a GraphQL query and return its data.
+
+    Args:
+        session (requests.Session): Shopify HTTP client.
+        url (str): Shopify Admin GraphQL endpoint.
+        headers (dict[str, str]): Request headers with the access token.
+        query (str): GraphQL query document.
+        variables (dict): Variable names mapped to JSON values.
+    """
     response = session.post(
         url,
         headers=headers,
@@ -107,12 +120,17 @@ def query_shopify(session, url, headers, query, variables):
     # GraphQL can report errors even when the HTTP request succeeds.
     payload = response.json()
     if payload.get("errors"):
-        raise ValueError(f"Shopify GraphQL errors: {payload['errors']}")
+        raise ShopifyGraphQLError(payload["errors"])
     return payload["data"]
 
 
 def next_cursor(connection, seen):
-    """Return the next Shopify cursor, or None at the end."""
+    """Return the next Shopify cursor, or None at the end.
+
+    Args:
+        connection (dict): GraphQL connection containing pageInfo.
+        seen (set[str]): Cursors already visited, updated in place.
+    """
     if not connection["pageInfo"]["hasNextPage"]:
         return None
 
@@ -125,7 +143,13 @@ def next_cursor(connection, seen):
 
 
 def iter_catalog_products(session, *, page_size=50, auth=None):
-    """Yield product IDs and titles in Shopify catalog order."""
+    """Yield product IDs and titles in Shopify catalog order.
+
+    Args:
+        session (requests.Session): Shopify HTTP client.
+        page_size (int): Maximum nodes requested per page.
+        auth (tuple[str, dict] | None): Shared GraphQL URL and headers.
+    """
     url, headers = auth or shopify_connection(session)
     cursor = None
     seen = set()
@@ -142,7 +166,14 @@ def iter_catalog_products(session, *, page_size=50, auth=None):
 
 
 def fetch_product(session, product_id, *, page_size=50, auth=None):
-    """Return one product with all variant pages collected under nodes."""
+    """Return one product with all variant pages collected under nodes.
+
+    Args:
+        session (requests.Session): Shopify HTTP client.
+        product_id (str): Shopify product GID.
+        page_size (int): Maximum nodes requested per page.
+        auth (tuple[str, dict] | None): Shared GraphQL URL and headers.
+    """
     url, headers = auth or shopify_connection(session)
     cursor = None
     seen = set()
@@ -291,7 +322,11 @@ def upsert(
 
 
 def load_airtable_destination(airtable):
-    """Read table URLs and validate the link used by variant writes."""
+    """Read table URLs and validate the link used by variant writes.
+
+    Args:
+        airtable (requests.Session): Client updated with the base token.
+    """
     # Check the destination schema before sending any writes.
     base_id = os.environ["AIRTABLE_BASE_ID"]
     token = os.environ["AIRTABLE_TOKEN"]
@@ -328,7 +363,11 @@ def load_airtable_destination(airtable):
 
 
 def map_product_fields(product):
-    """Build the Airtable field values for a Shopify product."""
+    """Build the Airtable field values for a Shopify product.
+
+    Args:
+        product (dict): Shopify product from fetch_product().
+    """
     return {
         "Product Title": product["title"],
         "Shopify Product ID": product["id"],
@@ -342,7 +381,12 @@ def map_product_fields(product):
 
 
 def map_variant_fields(variant, parent_id):
-    """Build the Airtable field values for a linked Shopify variant."""
+    """Build the Airtable field values for a linked Shopify variant.
+
+    Args:
+        variant (dict): Shopify variant node including inventoryItem.
+        parent_id (str): Airtable record ID of the parent product.
+    """
     inventory_item = variant["inventoryItem"] or {}
     return {
         "Variant Name": variant["title"],
@@ -357,7 +401,16 @@ def map_variant_fields(variant, parent_id):
 
 
 def index_airtable_records(airtable, url, key):
-    """Read every Airtable page and group rows by Shopify ID."""
+    """Read every Airtable page and group rows by Shopify ID.
+
+    Args:
+        airtable (requests.Session): Authenticated Airtable client.
+        url (str): Airtable table endpoint.
+        key (str): Field containing the Shopify product or variant GID.
+
+    Returns:
+        dict[str, list[dict]]: All matching rows grouped by Shopify ID.
+    """
     records = {}
     offset = None
     seen_offsets = set()
@@ -382,7 +435,12 @@ def index_airtable_records(airtable, url, key):
 
 
 def changed_fields(expected, actual):
-    """Return mapped field names whose Airtable values differ."""
+    """Return mapped field names whose Airtable values differ.
+
+    Args:
+        expected (dict): Mapped Shopify values by Airtable field name.
+        actual (dict): Existing Airtable fields, possibly missing blanks.
+    """
     changes = []
     for name, value in expected.items():
         # Airtable omits empty text, lists, and unchecked checkboxes.
@@ -461,7 +519,18 @@ def preview_product(
     airtable_products_by_shopify_id,
     airtable_variants_by_shopify_id,
 ):
-    """Compare one Shopify product and its current variants with Airtable."""
+    """Compare one Shopify product and its current variants with Airtable.
+
+    Args:
+        shopify_product (dict): Product with all variants under nodes.
+        airtable_products_by_shopify_id (dict[str, list[dict]]):
+            Airtable product rows grouped by Shopify product GID.
+        airtable_variants_by_shopify_id (dict[str, list[dict]]):
+            Airtable variant rows grouped by Shopify variant GID.
+
+    Returns:
+        tuple[str, list[str]]: Preview status and differences.
+    """
     shopify_product_id = shopify_product["id"]
     matching_product_rows = airtable_products_by_shopify_id.get(
         shopify_product_id, []

@@ -80,7 +80,17 @@ PostgreSQL permits one pending successor per product. A second partial unique in
 | failed with `retryable=True` | retry_pending | Waits for the original job |
 | interrupted or outcome_unknown | recovery_pending | Waits for recovery |
 
-The caller classifies a known failure. An uncertain write cannot be marked retryable. The waiting states persist the decision only. Automatic error classification, retry scheduling and recovery are still planned.
+[fail_sync_job()](src/vertex/sync_jobs.py) passes the operation and exception to [classify_sync_failure()](src/vertex/sync_attempts.py) before finalization. The operation distinguishes a read from a potentially saved write.
+
+| Failure | Decision |
+| --- | --- |
+| Connect timeout, read operation timeout, or read HTTP 408, 500, 502, 503 or 504 | Retry pending |
+| Shopify HTTP 429 or a GraphQL response containing only THROTTLED errors | Retry pending |
+| Airtable HTTP 429 with TOO_MANY_REQUESTS | Retry pending |
+| Unconfirmed Airtable PATCH, including a read timeout, HTTP 408 or server error | Recovery pending |
+| Validation errors, permission errors, billing limits or unrecognized rejections | Failed |
+
+Mixed GraphQL errors do not qualify for automatic retry. A failure can follow an earlier successful write. These decisions apply to queue claims. Scheduling retries, inspecting uncertain writes and running the worker are still pending.
 
 The row lock ends at commit. The running status keeps a successor waiting but cannot prove the original worker is alive. Worker execution, ownership checks and recovery are pending. The direct CLI still records unlinked attempts after fetching Shopify.
 

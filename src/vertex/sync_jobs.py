@@ -7,7 +7,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
 from src.vertex.models import BLOCKING_JOB_STATUSES, SyncAttempt, SyncJob
-from src.vertex.sync_attempts import SyncAttemptError
+from src.vertex.sync_attempts import SyncAttemptError, classify_sync_failure
 
 
 class JobClaim(NamedTuple):
@@ -23,9 +23,18 @@ def enqueue_sync_job(
 ) -> int:
     """Return the pending job ID in the caller's transaction.
 
-    Pass a canonical Shopify product GID and the initiating trigger
-    (manual, webhook or scheduled). Commit together with the source event.
-    A running job may have fetched its input, so only pending jobs merge.
+    Only pending jobs merge. Commit together with the source event.
+
+    Args:
+        session (Session): PostgreSQL session owned by the caller.
+        shopify_product_id (str): Product GID, e.g. gid://shopify/Product/1.
+        trigger_type (str): manual, webhook or scheduled.
+
+    Returns:
+        int: New or existing pending job ID.
+
+    Raises:
+        ValueError: The product ID is not a canonical GID.
     """
     prefix = "gid://shopify/Product/"
     number = shopify_product_id.removeprefix(prefix)
@@ -52,9 +61,17 @@ def enqueue_sync_job(
 def claim_sync_job(engine: Engine) -> JobClaim | None:
     """Commit one eligible job and its running attempt before any API call.
 
-    Pass a PostgreSQL engine. Return None when no eligible row is available
-    without waiting for another claimant. Database errors propagate and
-    the transaction rolls back if either write fails.
+    Both writes roll back together on failure.
+
+    Args:
+        engine (Engine): SQLAlchemy engine for Vertex PostgreSQL.
+
+    Returns:
+        JobClaim | None: Job, attempt and product IDs, or None when
+            no eligible job is available without waiting on a row lock.
+
+    Raises:
+        ValueError: The database does not support this claim strategy.
     """
     if engine.dialect.name != "postgresql":
         raise ValueError("Job claiming requires PostgreSQL row locks.")
@@ -98,11 +115,22 @@ def finish_sync_job(
 ) -> str:
     """Commit an attempt outcome and return the linked job's new status.
 
-    Pass the claim returned by claim_sync_job and a safe diagnostic.
-    Only known failures may be marked retryable. Uncertain writes and
-    confirmed interruptions require recovery before another write.
-    Stale or mismatched claims raise SyncAttemptError. Database errors
-    propagate. Either failure rolls back both updates.
+    Both updates roll back if either guard or write fails.
+
+    Args:
+        engine (Engine): SQLAlchemy engine for Vertex PostgreSQL.
+        claim (JobClaim): IDs returned by claim_sync_job().
+        attempt_status (str): succeeded, failed, interrupted or
+            outcome_unknown.
+        error_message (str | None): Safe diagnostic for this attempt.
+        retryable (bool): Request a retry for a known temporary failure.
+
+    Returns:
+        str: Committed job status.
+
+    Raises:
+        ValueError: Invalid outcome or retry combination.
+        SyncAttemptError: Stale or mismatched job or attempt.
     """
     if retryable and attempt_status != "failed":
         raise ValueError("Only a failed attempt can request a retry.")
@@ -148,3 +176,28 @@ def finish_sync_job(
                 f"No matching running attempt {claim.attempt_id}."
             )
     return job_status
+
+
+def fail_sync_job(
+    engine: Engine, claim: JobClaim, operation: str, error: Exception
+) -> str:
+    """Classify a remote failure and finalize the claim atomically.
+
+    Args:
+        engine (Engine): SQLAlchemy engine for Vertex PostgreSQL.
+        claim (JobClaim): Identifiers returned by claim_sync_job().
+        operation (str): shopify_read, airtable_read or airtable_patch.
+        error (Exception): Original exception from the API operation.
+
+    Returns:
+        str: Committed job status. No retry is executed here.
+
+    Raises:
+        ValueError: Unknown operation.
+        SyncAttemptError: Stale or mismatched claim.
+    """
+    failure = classify_sync_failure(operation, error)
+    return finish_sync_job(
+        engine, claim, failure.attempt_status, failure.error_message,
+        retryable=failure.retryable,
+    )

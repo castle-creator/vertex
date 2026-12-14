@@ -10,6 +10,7 @@ from uuid import uuid4
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from dotenv import load_dotenv
+import requests
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -18,7 +19,7 @@ from scripts.check_database import create_database_engine
 from src.vertex.models import SyncAttempt, SyncJob
 from src.vertex.sync_attempts import SyncAttemptError, finish_sync_attempt
 from src.vertex.sync_jobs import (
-    claim_sync_job, enqueue_sync_job, finish_sync_job,
+    claim_sync_job, enqueue_sync_job, fail_sync_job, finish_sync_job,
 )
 
 
@@ -199,6 +200,26 @@ class SyncJobTests(unittest.TestCase):
                     self.assertEqual(attempt.status, status)
                     self.assertEqual(attempt.error_message, message)
                     self.assertIsNotNone(attempt.finished_at)
+
+    def test_api_failure_controls_persisted_outcome(self):
+        cases = (
+            ("shopify_read", requests.ReadTimeout(), "failed",
+             "retry_pending"),
+            ("airtable_patch", requests.ReadTimeout(), "outcome_unknown",
+             "recovery_pending"),
+            ("airtable_patch", requests.ConnectTimeout(), "failed",
+             "retry_pending"),
+        )
+        for i, (operation, error, outcome, expected) in enumerate(cases):
+            with self.subTest(operation=operation, error=type(error)):
+                claim = self.queue_and_claim(PRODUCT + str(i))
+                fail_sync_job(self.worker, claim, operation, error)
+                with Session(self.worker) as session:
+                    job = session.get(SyncJob, claim.job_id)
+                    attempt = session.get(SyncAttempt, claim.attempt_id)
+                    self.assertEqual(job.status, expected)
+                    self.assertEqual(attempt.status, outcome)
+                    self.assertIn(type(error).__name__, attempt.error_message)
 
     def test_waiting_job_blocks_only_its_own_product(self):
         for status in ("failed", "outcome_unknown"):

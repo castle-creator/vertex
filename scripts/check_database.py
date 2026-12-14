@@ -17,7 +17,11 @@ def create_database_engine():
 
 
 def read_database_identity(engine):
-    """Return the database, active role, and public schema permission."""
+    """Return the database, active role, and public schema permission.
+
+    Args:
+        engine (Engine): SQLAlchemy engine for Vertex PostgreSQL.
+    """
     query = text("""
         SELECT
             current_database(),
