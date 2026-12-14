@@ -158,7 +158,7 @@ from the repository root:
 The attempt tests use in-memory SQLite and a simulated Airtable client.
 To include the job queue tests, point DATABASE_URL at a development
 PostgreSQL database where the role can create schemas. Each test creates
-a uniquely named schema, runs the queue migration and reverses it before
+a uniquely named schema, runs the migrations and reverses them before
 dropping the schema. From PowerShell run the following.
 
 ```powershell
@@ -167,9 +167,10 @@ $env:VERTEX_TEST_POSTGRES = "1"
 Remove-Item Env:VERTEX_TEST_POSTGRES
 ```
 
-The queue migration adds sync_jobs. The manual CLI still runs directly
-and records attempts without a queue worker. Verify
-the PostgreSQL and Airtable integration with a separate live apply.
+Queue claims link attempts to jobs using `sync_attempts.sync_job_id`.
+Run migrations through head before using apply mode. Historical attempts
+and new direct CLI attempts keep a null job ID. The CLI runs without a
+queue worker. Verify Airtable integration separately with a live apply.
 
 ## Roadmap
 

@@ -67,7 +67,11 @@ The Airtable catalog is a product mirror. Its current values cannot describe eac
 
 [enqueue_sync_job()](src/vertex/sync_jobs.py) accepts a Shopify product GID and the first trigger (manual, webhook or scheduled). The caller owns the transaction. Concurrent requests for the same pending product return the same job ID and preserve the original trigger. A request after processing starts can create a pending successor because the running job may already have fetched Shopify data.
 
-A partial unique index on product ID and status permits one pending and one running job per product. Completed jobs remain in history. The index blocks a second running job. The worker must still select eligible work and handle races before writing. The CLI does not use the queue yet. Worker ownership, attempt links and recovery remain planned.
+A partial unique index on product ID and status permits one pending and one running job per product. Completed jobs remain in history. The index blocks a second running job.
+
+[claim_sync_job()](src/vertex/sync_jobs.py) uses PostgreSQL `FOR UPDATE SKIP LOCKED` to claim the oldest available pending job, breaking ties by ID. It skips products with a running job. The job becomes running and its linked attempt starts in one transaction. An insert failure rolls back both changes. The caller receives the job ID, attempt ID and product GID after commit, or `None` if no job is available. Shopify fetching belongs after that commit.
+
+The row lock ends at commit. The running status keeps a successor waiting but cannot prove the original worker is alive. Worker execution, ownership checks and recovery are pending. The direct CLI still records unlinked attempts after fetching Shopify.
 
 ## Planned boundaries
 

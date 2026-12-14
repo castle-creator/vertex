@@ -2,7 +2,9 @@
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, Index, Text, func, text
+from sqlalchemy import (
+    CheckConstraint, DateTime, ForeignKey, Index, Text, func, text,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -60,6 +62,11 @@ class SyncAttempt(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    # Historical and direct CLI attempts have no queue job.
+    sync_job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sync_jobs.id", name="fk_sync_attempts_sync_job_id"),
+        index=True,
+    )
     shopify_product_id: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text, server_default="running")
     started_at: Mapped[datetime] = mapped_column(
