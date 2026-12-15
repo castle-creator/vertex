@@ -1,4 +1,8 @@
-"""Run one eligible Vertex product job and exit."""
+"""Process at most one pending product job from the PostgreSQL queue.
+
+Requires --apply because claiming changes queue state and the worker
+can write to Airtable. This command neither enqueues work nor polls.
+"""
 
 import argparse
 import sys
@@ -17,7 +21,27 @@ from src.vertex.sync_worker import run_one_sync_job
 
 
 def main():
-    """Return zero for idle or successful execution, one for failure."""
+    """Parse the command line and run one worker invocation.
+
+    Require --apply before loading .env or opening the database. Pass
+    a PostgreSQL engine and separate Shopify and Airtable sessions to
+    run_one_sync_job(). Close both sessions and dispose of the engine
+    even if execution raises an exception.
+
+    Print the claim identifiers and job status after finalization,
+    or report that no pending job was eligible.
+
+    Returns:
+        int: Exit code 0 for an idle run or a successful job. Code 1
+            for a failed job or one awaiting retry or recovery.
+
+    Raises:
+        SystemExit: argparse displays help (0) or rejects invalid
+            arguments, including a missing --apply (2).
+        ValueError: Configuration or worker inputs are invalid.
+        SQLAlchemyError: Database setup or a transaction failed.
+        SyncAttemptError: The claim failed a finalization check.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--apply", action="store_true", required=True,
