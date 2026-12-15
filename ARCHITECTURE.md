@@ -9,23 +9,23 @@ Vertex provides a manually invoked Shopify-to-Airtable catalog sync. Apply mode 
 | [Catalog CLI](scripts/sync_catalog.py) | Selects one product or the entire catalog. Reads Shopify and Airtable, maps source data, and previews or applies the sync. |
 | Shopify Admin GraphQL | Supplies the store's product IDs, variants, and canonical values for the current sync direction. |
 | Airtable REST API | Stores the product and variant mirror. Returns the record IDs used to link variants to products. |
-| [Sync attempt model](src/vertex/models.py) | Defines the database record for one product sync execution and its outcome. |
-| [Attempt persistence](src/vertex/sync_attempts.py) | Commits an attempt before its Airtable writes and records the final outcome in a separate transaction. |
+| [Database models](src/vertex/models.py) | Define product jobs, their attempts and the constraints that protect both. |
+| [Attempt persistence and classification](src/vertex/sync_attempts.py) | Records direct CLI attempts and classifies API failures for queued work. |
+| [Job queue](src/vertex/sync_jobs.py) | Registers product work, claims jobs and finalizes each claim together with its attempt. |
 | [Database connection check](scripts/check_database.py) | Provides the current SQLAlchemy engine setup and a read-only check of the configured database, login, and schema permissions. |
 | [Alembic environment](migrations/env.py) | Connects to PostgreSQL, loads model metadata for schema comparison, and applies or renders committed revisions. |
 
 The older API scripts under `scripts/` are manual probes. Use the commands in the [README](README.md) for normal setup and operation.
 
-## Data flows
+## Direct CLI data flow
 
 ```mermaid
 flowchart TD
     C["CLI: select product or catalog"] --> A["Read Airtable schema and rows"]
     A --> S["Fetch Shopify product and all variant pages"]
-    S --> M["Map to Airtable fields"]
-    M --> P["Preview: compare and report"]
-    M --> B["Apply: commit a running PostgreSQL attempt"]
-    B --> W["Upsert the Airtable product"]
+    S --> P["Preview: map, compare and report"]
+    S --> B["Apply: commit a running PostgreSQL attempt"]
+    B --> W["Validate status, map and upsert the product"]
     W --> V["Use the returned Airtable ID to upsert variants"]
     V --> R["Validate returned links and report changes"]
     R --> F["Commit the attempt outcome"]
@@ -64,6 +64,18 @@ An operator needs to inspect missing or changed fields before sending updates. R
 The Airtable catalog is a product mirror. Its current values cannot describe each attempt or why one stopped. Store attempt history in PostgreSQL so the application can distinguish separate runs for the same product. Separate commits around remote writes avoid keeping a database transaction open across HTTP requests. The trade-off is that a crash or lost response can leave an ambiguous outcome that recovery must investigate.
 
 ## Product job queue
+
+The CLI and queue have different transaction boundaries. The CLI fetches Shopify data before opening an unlinked attempt. A queue claim creates a linked attempt before the worker would fetch data. A failed fetch can therefore be recorded against a claim. A direct CLI apply bypasses queue coordination.
+
+```mermaid
+flowchart TD
+    E["Enqueue product"] --> Q["Pending job"]
+    Q --> C["Claim transaction: job and new attempt running"]
+    C -.-> W["Planned worker: fetch Shopify, then sync Airtable"]
+    W -.-> F["Finalize transaction: save both outcomes"]
+    F --> T["Succeeded or failed: successor eligible"]
+    F --> H["Retry or recovery pending: successor waits"]
+```
 
 [enqueue_sync_job()](src/vertex/sync_jobs.py) accepts a Shopify product GID and the first trigger (manual, webhook or scheduled). The caller owns the transaction. Concurrent requests for the same pending product return the same job ID and preserve the original trigger. A request after processing starts can create a pending successor because the running job may already have fetched Shopify data.
 
