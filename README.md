@@ -10,8 +10,8 @@ creates missing records and updates existing matches. Vertex writes the
 product first, then uses its Airtable record ID to link each variant.
 Repeat runs resend the mapped fields.
 
-The PostgreSQL queue supports registering jobs, claiming work and
-recording outcomes. The CLI still runs directly. No background process
+The PostgreSQL queue supports registering jobs and running one pending
+job on demand. The catalog CLI still runs directly. No background process
 currently polls the queue, retries writes or receives webhooks.
 
 See [Architecture](ARCHITECTURE.md) for the component map, data flows,
@@ -111,6 +111,27 @@ records is a future reconciliation feature.
 .\vertexenv\Scripts\python.exe scripts/sync_catalog.py --catalog --apply
 ```
 
+## Run one queued product job
+
+After configuring PostgreSQL and applying the migrations, use this
+command to process at most one eligible pending job.
+
+```powershell
+.\vertexenv\Scripts\python.exe scripts/run_worker.py --apply
+```
+
+This command can write to Airtable. It requires `--apply` and has no
+preview mode. It takes the oldest eligible job registered through
+`enqueue_sync_job()`. The catalog CLI does not enqueue jobs. Avoid
+running a direct apply for the same product while a worker is active.
+
+The worker prints the job, attempt and product IDs before fetching
+Shopify data. It exits with code 0 on success or when no job is eligible.
+An idle run makes no API calls. A failed or waiting job returns code 1.
+For a database error, check both rows and preview the product before
+attempting any repair. An Airtable write can survive a failed commit.
+The worker does not resume running or waiting jobs.
+
 ## Check PostgreSQL connectivity
 
 Set `DATABASE_URL` in the ignored local `.env`. For a local PostgreSQL
@@ -199,6 +220,6 @@ unchanged. See [queue outcomes](ARCHITECTURE.md#product-job-queue).
 
 ## Roadmap
 
-- Worker execution, durable record mappings, retries, and reconciliation
+- Worker polling, durable record mappings, retries, and reconciliation
 - Shopify webhook intake with FastAPI
 - Approved Airtable-to-Shopify updates

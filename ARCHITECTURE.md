@@ -12,6 +12,7 @@ Vertex provides a manually invoked Shopify-to-Airtable catalog sync. Apply mode 
 | [Database models](src/vertex/models.py) | Define product jobs, their attempts and the constraints that protect both. |
 | [Attempt persistence and classification](src/vertex/sync_attempts.py) | Records direct CLI attempts and classifies API failures for queued work. |
 | [Job queue](src/vertex/sync_jobs.py) | Registers product work, claims jobs and finalizes each claim together with its attempt. |
+| [Worker CLI](scripts/run_worker.py) and [worker](src/vertex/sync_worker.py) | Require explicit apply permission and execute up to one pending product job per invocation. |
 | [Database connection check](scripts/check_database.py) | Provides the current SQLAlchemy engine setup and a read-only check of the configured database, login, and schema permissions. |
 | [Alembic environment](migrations/env.py) | Connects to PostgreSQL, loads model metadata for schema comparison, and applies or renders committed revisions. |
 
@@ -65,14 +66,14 @@ The Airtable catalog is a product mirror. Its current values cannot describe eac
 
 ## Product job queue
 
-The CLI and queue have different transaction boundaries. The CLI fetches Shopify data before opening an unlinked attempt. A queue claim creates a linked attempt before the worker would fetch data. A failed fetch can therefore be recorded against a claim. A direct CLI apply bypasses queue coordination.
+The catalog CLI fetches Shopify data before opening an unlinked attempt. A queue claim creates a linked attempt before the worker fetches data. A failed fetch can therefore be recorded against a claim. A direct catalog apply bypasses queue coordination.
 
 ```mermaid
 flowchart TD
     E["Enqueue product"] --> Q["Pending job"]
     Q --> C["Claim transaction: job and new attempt running"]
-    C -.-> W["Planned worker: fetch Shopify, then sync Airtable"]
-    W -.-> F["Finalize transaction: save both outcomes"]
+    C --> W["Worker: fetch Shopify, then sync Airtable"]
+    W --> F["Finalize transaction: save both outcomes"]
     F --> T["Succeeded or failed: successor eligible"]
     F --> H["Retry or recovery pending: successor waits"]
 ```
@@ -102,9 +103,11 @@ PostgreSQL permits one pending successor per product. A second partial unique in
 | Unconfirmed Airtable PATCH, including a read timeout, HTTP 408 or server error | Recovery pending |
 | Validation errors, permission errors, billing limits or unrecognized rejections | Failed |
 
-Mixed GraphQL errors do not qualify for automatic retry. A failure can follow an earlier successful write. These decisions apply to queue claims. Scheduling retries, inspecting uncertain writes and running the worker are still pending.
+Mixed GraphQL errors do not qualify for automatic retry. A failure can follow an earlier successful write. These decisions apply to queue claims. Scheduling retries and automatically inspecting uncertain writes remain pending.
 
-The row lock ends at commit. The running status keeps a successor waiting but cannot prove the original worker is alive. Worker execution, ownership checks and recovery are pending. The direct CLI still records unlinked attempts after fetching Shopify.
+`run_one_sync_job()` checks apply permission before claiming. It fetches the claimed product, checks its ID, reads the Airtable schema and calls `sync_product()` without the catalog CLI's before-and-after report. No transaction spans HTTP. The worker uses the existing claim for both success and failure. If finalization raises a database error, the worker stops without reclassifying the error or repeating the write. Inspect the stored state before intervening.
+
+The row lock ends at commit. The running status keeps a successor waiting but cannot prove the original worker is alive. Preventing stale workers from writing after recovery, automatic recovery and coordination with direct catalog applies remain open.
 
 ## Planned boundaries
 

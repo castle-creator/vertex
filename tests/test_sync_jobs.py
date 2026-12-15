@@ -5,6 +5,7 @@ from importlib import import_module
 import os
 from threading import Barrier
 import unittest
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from alembic.migration import MigrationContext
@@ -21,6 +22,7 @@ from src.vertex.sync_attempts import SyncAttemptError, finish_sync_attempt
 from src.vertex.sync_jobs import (
     claim_sync_job, enqueue_sync_job, fail_sync_job, finish_sync_job,
 )
+from src.vertex.sync_worker import run_one_sync_job
 
 
 PRODUCT = "gid://shopify/Product/123"
@@ -38,7 +40,7 @@ migrations = (
 
 @unittest.skipUnless(os.getenv("VERTEX_TEST_POSTGRES") == "1",
                      "Set VERTEX_TEST_POSTGRES=1 for PostgreSQL tests")
-class SyncJobTests(unittest.TestCase):
+class PostgresQueueCase(unittest.TestCase):
     def setUp(self):
         load_dotenv()
         self.engine = create_database_engine()
@@ -72,6 +74,8 @@ class SyncJobTests(unittest.TestCase):
                     migration.downgrade()
             conn.execute(text(f"DROP SCHEMA {self.schema}"))
 
+
+class SyncJobTests(PostgresQueueCase):
     def test_concurrent_requests_share_one_pending_job(self):
         ready = Barrier(3)
 
@@ -281,3 +285,154 @@ class SyncJobTests(unittest.TestCase):
             attempt = session.get(SyncAttempt, claim.attempt_id)
             self.assertEqual(job.status, winner)
             self.assertEqual(attempt.status, winner)
+
+
+class SyncWorkerTests(PostgresQueueCase):
+    def setUp(self):
+        super().setUp()
+        self.shopify = Mock(spec=requests.Session)
+        self.airtable = Mock(spec=requests.Session)
+        self.fetch = self.enterContext(patch(
+            "src.vertex.sync_worker.fetch_product"
+        ))
+        self.fetch.return_value = {
+            "id": PRODUCT, "title": "Wax", "handle": "wax",
+            "vendor": "Shop", "productType": "Wax", "status": "ACTIVE",
+            "tags": [], "updatedAt": "2026-12-14T00:00:00Z",
+            "variants": {"nodes": [{
+                "id": "gid://shopify/ProductVariant/456", "title": "Blue",
+                "sku": "B", "price": "10", "inventoryQuantity": 2,
+                "inventoryItem": None,
+            }]},
+        }
+        self.destination = self.enterContext(patch(
+            "src.vertex.sync_worker.load_airtable_destination",
+            return_value=("products", "variants", {"ACTIVE"}),
+        ))
+        self.enterContext(patch("scripts.sync_catalog.sleep"))
+        self.airtable.patch.side_effect = self.saved
+
+    def saved(self, url, *, json, timeout):
+        record_id = "recParent" if url == "products" else "recChild"
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = {
+            "createdRecords": [record_id], "updatedRecords": [],
+            "records": [{"id": record_id, **json["records"][0]}],
+        }
+        return response
+
+    def enqueue(self, product=PRODUCT):
+        with Session(self.worker) as session, session.begin():
+            return enqueue_sync_job(session, product, "manual")
+
+    def execute_one(self):
+        return run_one_sync_job(
+            self.worker, self.shopify, self.airtable, apply=True
+        )
+
+    def check_rows(self, job_status, attempt_status):
+        with Session(self.worker) as session:
+            attempt = session.scalars(select(SyncAttempt)).one()
+            job = session.get(SyncJob, attempt.sync_job_id)
+            self.assertEqual(job.shopify_product_id, PRODUCT)
+            self.assertEqual(attempt.shopify_product_id, PRODUCT)
+            self.assertEqual(job.status, job_status)
+            self.assertEqual(attempt.status, attempt_status)
+            self.assertEqual(
+                attempt.finished_at is None, attempt_status == "running"
+            )
+            return job.id, attempt.id, attempt.error_message
+
+    def test_empty_queue_and_missing_permission(self):
+        self.assertIsNone(self.execute_one())
+        job_id = self.enqueue()
+        with self.assertRaises(ValueError):
+            run_one_sync_job(
+                self.worker, self.shopify, self.airtable, apply=False
+            )
+        self.fetch.assert_not_called()
+        self.destination.assert_not_called()
+        self.airtable.patch.assert_not_called()
+        with Session(self.worker) as session:
+            self.assertIsNone(session.scalar(select(SyncAttempt)))
+            self.assertEqual(session.get(SyncJob, job_id).status, "pending")
+
+    def test_one_committed_claim_and_linked_variant(self):
+        first = self.enqueue()
+        second = self.enqueue(PRODUCT + "4")
+        product = self.fetch.return_value
+
+        def fetch(session, gid):
+            self.assertEqual(self.worker.pool.checkedout(), 0)
+            self.check_rows("running", "running")
+            return product
+
+        self.fetch.side_effect = fetch
+        claim, status = self.execute_one()
+        self.fetch.assert_called_once_with(self.shopify, PRODUCT)
+        self.assertEqual(status, "succeeded")
+        self.assertEqual(claim.job_id, first)
+        self.assertEqual(
+            self.check_rows(status, status), (first, claim.attempt_id, None)
+        )
+        with Session(self.worker) as session:
+            self.assertEqual(session.get(SyncJob, second).status, "pending")
+        parent, child = self.airtable.patch.call_args_list
+        parent_fields = parent.kwargs["json"]["records"][0]["fields"]
+        self.assertEqual(parent_fields["Shopify Product ID"], PRODUCT)
+        fields = child.kwargs["json"]["records"][0]["fields"]
+        self.assertEqual(fields["Product"], ["recParent"])
+
+    def test_failed_fetch(self):
+        self.enqueue()
+        self.fetch.side_effect = requests.ReadTimeout()
+        self.assertEqual(self.execute_one()[1], "retry_pending")
+        _, _, message = self.check_rows("retry_pending", "failed")
+        self.assertEqual(message, "shopify_read: ReadTimeout")
+        self.destination.assert_not_called()
+        self.airtable.patch.assert_not_called()
+
+    def test_failed_schema_read(self):
+        self.enqueue()
+        self.destination.side_effect = requests.ReadTimeout()
+        self.assertEqual(self.execute_one()[1], "retry_pending")
+        _, _, message = self.check_rows("retry_pending", "failed")
+        self.assertEqual(message, "airtable_read: ReadTimeout")
+        self.airtable.patch.assert_not_called()
+
+    def test_rejected_patch(self):
+        self.enqueue()
+        response = requests.Response()
+        response.status_code = 422
+        self.airtable.patch.side_effect = [response]
+        self.assertEqual(self.execute_one()[1], "failed")
+        self.assertEqual(self.check_rows("failed", "failed")[2],
+                         "Airtable HTTP 422")
+
+    def test_unknown_variant_write_after_saved_parent(self):
+        self.enqueue()
+
+        def save_parent(url, **kwargs):
+            if url == "variants":
+                raise requests.ReadTimeout()
+            return self.saved(url, **kwargs)
+
+        self.airtable.patch.side_effect = save_parent
+        self.assertEqual(self.execute_one()[1], "recovery_pending")
+        self.check_rows("recovery_pending", "outcome_unknown")
+        self.assertEqual(self.airtable.patch.call_count, 2)
+
+    def test_finalization_error_rolls_back_without_reclassifying(self):
+        self.enqueue()
+        with self.engine.begin() as conn:
+            self.set_path(conn)
+            conn.execute(text(
+                "ALTER TABLE sync_attempts ADD CHECK (status = 'running')"
+            ))
+        with patch("src.vertex.sync_worker.fail_sync_job") as fail:
+            with self.assertRaises(IntegrityError):
+                self.execute_one()
+            fail.assert_not_called()
+        self.check_rows("running", "running")
+        self.assertEqual(self.airtable.patch.call_count, 2)
