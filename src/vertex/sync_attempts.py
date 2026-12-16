@@ -1,6 +1,7 @@
 """Persist the outcome of one product's Airtable sync."""
 
 from contextlib import contextmanager
+import os
 from typing import NamedTuple
 
 import requests
@@ -9,6 +10,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.vertex.models import SyncAttempt
+
+
+class AirtableValidationError(ValueError):
+    """A Vertex-authored diagnostic safe to store and show operators."""
 
 
 class AirtableWriteOutcomeUnknown(RuntimeError):
@@ -74,6 +79,10 @@ def _summarize_airtable_rejection(response):
     # PostgreSQL text requires valid UTF-8 and cannot contain NUL.
     summary = summary.replace("\x00", "\ufffd")
     summary = summary.encode("utf-8", errors="replace").decode("utf-8")
+    for name in ("AIRTABLE_TOKEN", "SHOPIFY_CLIENT_SECRET", "DATABASE_URL"):
+        secret = os.getenv(name)
+        if secret:
+            summary = summary.replace(secret, "[redacted]")
     if not isinstance(airtable_error_type, str):
         airtable_error_type = None
     return summary, airtable_error_type
@@ -97,6 +106,8 @@ def classify_sync_failure(operation: str, error: Exception) -> SyncFailure:
         raise ValueError("Unknown sync operation.")
     patch = operation == "airtable_patch"
     shopify = operation == "shopify_read"
+    if isinstance(error, AirtableValidationError):
+        return SyncFailure("failed", str(error), False)
     if isinstance(error, AirtableWriteOutcomeUnknown):
         return SyncFailure("outcome_unknown", str(error), False)
     if isinstance(error, ShopifyGraphQLError):
@@ -212,6 +223,8 @@ def record_sync_attempt(engine, shopify_product_id):
         raise
     except Exception as error:
         message = type(error).__name__
+        if isinstance(error, AirtableValidationError):
+            message = str(error)
         if (
             isinstance(error, requests.HTTPError)
             and error.response is not None

@@ -19,11 +19,25 @@ if not __package__:
 
 from scripts.check_database import create_database_engine
 from src.vertex.sync_attempts import (
+    AirtableValidationError,
     AirtableWriteOutcomeUnknown,
     ShopifyGraphQLError,
     SyncAttemptError,
+    classify_sync_failure,
     record_sync_attempt,
 )
+
+REQUIRED_FIELDS = {
+    "Products": (
+        "Product Title", "Shopify Product ID", "Handle", "Vendor",
+        "Product Type", "Shopify Status", "Tags", "Shopify Updated At",
+        "Variants",
+    ),
+    "Variants": (
+        "Variant Name", "Shopify Variant ID", "Product", "SKU", "Price",
+        "Available Quantity", "Inventory Tracked", "Shopify Inventory Item ID",
+    ),
+}
 
 PRODUCT_QUERY = """
 query GetProduct($id: ID!, $first: Int!, $after: String) {
@@ -291,7 +305,7 @@ def upsert(
             isinstance(response_details, dict)
             and response_details.get("message") == "partialSuccess"
         ):
-            raise ValueError(
+            raise AirtableValidationError(
                 f"Airtable PATCH for {shopify_id_field} only partially "
                 "succeeded."
             )
@@ -321,11 +335,93 @@ def upsert(
     return saved_records
 
 
+def _validate_airtable_schema(payload):
+    """Check mapped fields and links before any product is written.
+
+    Args:
+        payload (object): Decoded Airtable metadata response containing
+            a tables array with field definitions for each table.
+
+    Returns:
+        tuple[str, str, set[str]]: Product and variant table IDs and
+            the allowed Shopify status names.
+
+    Raises:
+        AirtableValidationError: Incomplete or incompatible metadata.
+    """
+    try:
+        if not isinstance(payload["tables"], list):
+            raise TypeError("tables")
+        tables = {table["name"]: table for table in payload["tables"]}
+        fields = {}
+        for name, required in REQUIRED_FIELDS.items():
+            if name not in tables:
+                raise AirtableValidationError(
+                    f"Airtable table {name} is missing. Check its name "
+                    "and base access."
+                )
+            table = tables[name]
+            if (
+                not isinstance(table["id"], str) or not table["id"]
+                or not isinstance(table["fields"], list)
+            ):
+                raise AirtableValidationError(
+                    f"Airtable returned invalid metadata for {name}."
+                )
+            fields[name] = {f["name"]: f for f in table["fields"]}
+            missing = [key for key in required if key not in fields[name]]
+            if missing:
+                raise AirtableValidationError(
+                    f"Restore missing Airtable fields in {name}: "
+                    + ", ".join(missing)
+                )
+
+        status = fields["Products"]["Shopify Status"]
+        if status["type"] != "singleSelect":
+            raise AirtableValidationError(
+                "Set Products.Shopify Status to Single select in Airtable."
+            )
+        choices = status["options"]["choices"]
+        if not isinstance(choices, list) or not all(
+            isinstance(choice["name"], str) for choice in choices
+        ):
+            raise AirtableValidationError(
+                "Check the choices for Products.Shopify Status."
+            )
+        statuses = {choice["name"] for choice in choices}
+        for source, field, target in (
+            ("Variants", "Product", "Products"),
+            ("Products", "Variants", "Variants"),
+        ):
+            link = fields[source][field]
+            if (
+                link.get("type") != "multipleRecordLinks"
+                or link.get("options", {}).get("linkedTableId")
+                != tables[target]["id"]
+            ):
+                raise AirtableValidationError(
+                    f"{source}.{field} must link to the {target} table."
+                )
+    except (AttributeError, KeyError, TypeError) as error:
+        raise AirtableValidationError(
+            "Airtable returned incomplete or malformed table metadata. "
+            "Check the base schema response."
+        ) from error
+    return tables["Products"]["id"], tables["Variants"]["id"], statuses
+
+
 def load_airtable_destination(airtable):
-    """Read table URLs and validate the link used by variant writes.
+    """Read table URLs and validate the destination before syncing.
 
     Args:
         airtable (requests.Session): Client updated with the base token.
+
+    Returns:
+        tuple[str, str, set[str]]: Product URL, variant URL and statuses.
+
+    Raises:
+        AirtableValidationError: Invalid destination or metadata.
+        requests.RequestException: The metadata request failed.
     """
     # Check the destination schema before sending any writes.
     base_id = os.environ["AIRTABLE_BASE_ID"]
@@ -336,28 +432,17 @@ def load_airtable_destination(airtable):
         timeout=20,
     )
     schema.raise_for_status()
-    tables = {table["name"]: table for table in schema.json()["tables"]}
-    products, variant_table = tables["Products"], tables["Variants"]
-    product_schema = {field["name"]: field for field in products["fields"]}
-    variant_schema = {
-        field["name"]: field for field in variant_table["fields"]
-    }
-
-    status_choices = product_schema["Shopify Status"]["options"]["choices"]
-    statuses = {choice["name"] for choice in status_choices}
-
-    link = variant_schema["Product"]
-    if (
-        link["type"] != "multipleRecordLinks"
-        or link["options"]["linkedTableId"] != products["id"]
-    ):
-        raise ValueError(
-            "Variants.Product must link to the Products table."
-        )
+    try:
+        payload = schema.json()
+    except requests.JSONDecodeError as error:
+        raise AirtableValidationError(
+            "Airtable returned invalid JSON for the base schema."
+        ) from error
+    products_id, variants_id, statuses = _validate_airtable_schema(payload)
     base_url = f"https://api.airtable.com/v0/{base_id}"
     return (
-        f"{base_url}/{quote(products['id'])}",
-        f"{base_url}/{quote(variant_table['id'])}",
+        f"{base_url}/{quote(products_id)}",
+        f"{base_url}/{quote(variants_id)}",
         statuses,
     )
 
@@ -619,7 +704,12 @@ def sync_product(
     variants = shopify_product["variants"]["nodes"]
     status = shopify_product["status"]
     if status not in statuses:
-        raise ValueError(f"Shopify status {status} is absent in Airtable.")
+        label = "the current Shopify status"
+        if status in ("ACTIVE", "ARCHIVED", "DRAFT", "UNLISTED"):
+            label = status
+        raise AirtableValidationError(
+            f"Add {label} to the choices in Airtable Products.Shopify Status."
+        )
     if not apply:
         return
 
@@ -659,7 +749,7 @@ def sync_product(
             if row["fields"].get("Product") == [parent_id]
         }
         if linked != expected or len(records) != len(expected):
-            raise ValueError(
+            raise AirtableValidationError(
                 "Airtable did not return the expected linked variants."
             )
     print(f"Verified {len(variants)} variants linked to {parent_id}.")
@@ -772,8 +862,20 @@ if __name__ == "__main__":
         main()
     except requests.HTTPError as error:
         response = error.response
+        if response is not None and (response.url or "").startswith(
+            "https://api.airtable.com/"
+        ):
+            operation = "airtable_read"
+            if response.request and response.request.method == "PATCH":
+                operation = "airtable_patch"
+        else:
+            operation = "shopify_read"
         raise SystemExit(
-            f"API returned HTTP {response.status_code}: {response.text}"
+            classify_sync_failure(operation, error).error_message
+        ) from None
+    except ShopifyGraphQLError as error:
+        raise SystemExit(
+            classify_sync_failure("shopify_read", error).error_message
         ) from None
     except requests.RequestException as error:
         raise SystemExit(

@@ -1,5 +1,7 @@
 """Queue, claim and finalize product refreshes in PostgreSQL."""
 
+import json
+import logging
 from typing import NamedTuple
 
 from sqlalchemy import Engine, func, select, text, update
@@ -8,6 +10,8 @@ from sqlalchemy.orm import Session, aliased
 
 from src.vertex.models import BLOCKING_JOB_STATUSES, SyncAttempt, SyncJob
 from src.vertex.sync_attempts import SyncAttemptError, classify_sync_failure
+
+logger = logging.getLogger(__name__)
 
 
 class JobClaim(NamedTuple):
@@ -112,10 +116,12 @@ def finish_sync_job(
     error_message: str | None = None,
     *,
     retryable: bool = False,
+    operation: str | None = None,
 ) -> str:
     """Commit an attempt outcome and return the linked job's new status.
 
-    Both updates roll back if either guard or write fails.
+    Both updates roll back if either guard or write fails. Log the
+    outcome only after both updates commit.
 
     Args:
         engine (Engine): SQLAlchemy engine for Vertex PostgreSQL.
@@ -124,6 +130,7 @@ def finish_sync_job(
             outcome_unknown.
         error_message (str | None): Safe diagnostic for this attempt.
         retryable (bool): Request a retry for a known temporary failure.
+        operation (str | None): Failed API operation, if applicable.
 
     Returns:
         str: Committed job status.
@@ -151,7 +158,7 @@ def finish_sync_job(
             SyncJob.status == "running",
         )
         .values(status=job_status)
-        .returning(SyncJob.id)
+        .returning(SyncJob.trigger_type)
     )
     finish_attempt = (
         update(SyncAttempt)
@@ -169,12 +176,26 @@ def finish_sync_job(
         .returning(SyncAttempt.id)
     )
     with Session(engine) as session, session.begin():
-        if session.scalar(finish_job) is None:
+        trigger = session.scalar(finish_job)
+        if trigger is None:
             raise SyncAttemptError(f"No matching running job {claim.job_id}.")
         if session.scalar(finish_attempt) is None:
             raise SyncAttemptError(
                 f"No matching running attempt {claim.attempt_id}."
             )
+    level = logging.INFO if job_status == "succeeded" else logging.ERROR
+    logger.log(level, json.dumps({
+        "event": "sync_job_finalized",
+        "job_id": claim.job_id,
+        "attempt_id": claim.attempt_id,
+        "shopify_product_id": claim.shopify_product_id,
+        "trigger_type": trigger,
+        "operation": operation,
+        "job_status": job_status,
+        "attempt_status": attempt_status,
+        "retryable": retryable,
+        "error_message": error_message,
+    }))
     return job_status
 
 
@@ -199,5 +220,5 @@ def fail_sync_job(
     failure = classify_sync_failure(operation, error)
     return finish_sync_job(
         engine, claim, failure.attempt_status, failure.error_message,
-        retryable=failure.retryable,
+        retryable=failure.retryable, operation=operation,
     )

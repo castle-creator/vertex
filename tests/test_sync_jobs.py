@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
+import json
 from multiprocessing import get_context
 import os
 import sys
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from scripts import run_worker
 from scripts.check_database import create_database_engine
+from scripts.sync_catalog import load_airtable_destination
 from src.vertex.models import SyncAttempt, SyncJob
 from src.vertex.sync_attempts import SyncAttemptError, finish_sync_attempt
 from src.vertex.sync_jobs import (
@@ -372,7 +374,12 @@ class SyncWorkerTests(PostgresQueueCase):
             return product
 
         self.fetch.side_effect = fetch
-        claim, status = self.execute_one()
+        with self.assertLogs("src.vertex.sync_jobs", "INFO") as logs:
+            claim, status = self.execute_one()
+        record, = logs.records
+        outcome = json.loads(record.getMessage())
+        self.assertEqual(outcome["job_status"], "succeeded")
+        self.assertIsNone(outcome["error_message"])
         self.fetch.assert_called_once_with(self.shopify, PRODUCT)
         self.assertEqual(status, "succeeded")
         self.assertEqual(claim.job_id, first)
@@ -390,7 +397,10 @@ class SyncWorkerTests(PostgresQueueCase):
     def test_failed_fetch(self):
         self.enqueue()
         self.fetch.side_effect = requests.ReadTimeout()
-        self.assertEqual(self.execute_one()[1], "retry_pending")
+        with self.assertLogs("src.vertex.sync_jobs", "ERROR") as logs:
+            self.assertEqual(self.execute_one()[1], "retry_pending")
+        record, = logs.records
+        self.assertTrue(json.loads(record.getMessage())["retryable"])
         _, _, message = self.check_rows("retry_pending", "failed")
         self.assertEqual(message, "shopify_read: ReadTimeout")
         self.destination.assert_not_called()
@@ -403,6 +413,32 @@ class SyncWorkerTests(PostgresQueueCase):
         _, _, message = self.check_rows("retry_pending", "failed")
         self.assertEqual(message, "airtable_read: ReadTimeout")
         self.airtable.patch.assert_not_called()
+
+    def test_missing_table_is_reported_and_saved_before_writes(self):
+        job_id = self.enqueue()
+        self.destination.side_effect = load_airtable_destination
+        self.airtable.headers = {}
+        self.airtable.get.return_value.json.return_value = {"tables": []}
+        with (
+            patch("scripts.sync_catalog.os") as config,
+            self.assertLogs("src.vertex.sync_jobs", "ERROR") as logs,
+        ):
+            config.environ = {
+                "AIRTABLE_TOKEN": "private", "AIRTABLE_BASE_ID": "base",
+            }
+            claim, status = self.execute_one()
+        self.assertEqual(status, "failed")
+        self.airtable.patch.assert_not_called()
+        _, _, reason = self.check_rows("failed", "failed")
+        self.assertIn("table Products is missing", reason)
+        record, = logs.records
+        self.assertEqual(json.loads(record.getMessage()), {
+            "event": "sync_job_finalized", "job_id": job_id,
+            "attempt_id": claim.attempt_id, "shopify_product_id": PRODUCT,
+            "trigger_type": "manual", "operation": "airtable_read",
+            "job_status": "failed", "attempt_status": "failed",
+            "retryable": False, "error_message": reason,
+        })
 
     def test_rejected_patch(self):
         self.enqueue()
@@ -433,7 +469,10 @@ class SyncWorkerTests(PostgresQueueCase):
             conn.execute(text(
                 "ALTER TABLE sync_attempts ADD CHECK (status = 'running')"
             ))
-        with patch("src.vertex.sync_worker.fail_sync_job") as fail:
+        with (
+            patch("src.vertex.sync_worker.fail_sync_job") as fail,
+            self.assertNoLogs("src.vertex.sync_jobs", "INFO"),
+        ):
             with self.assertRaises(IntegrityError):
                 self.execute_one()
             fail.assert_not_called()

@@ -63,6 +63,13 @@ Name the reciprocal linked field on Products `Variants`. A product can
 link to multiple variants. The product upsert enables Airtable typecasting
 for Tags, which can add missing select choices when permitted.
 
+Preview, direct apply and the worker check both table names, all listed
+field names, the Shopify Status single-select choices and the two link
+targets before writing. If a field is missing, check whether it was
+renamed and restore the expected name or field definition above. Vertex
+does not recreate schema fields. A direct CLI schema failure occurs
+before opening an attempt. A worker has already claimed its attempt.
+
 ## Run a single-product sync
 
 Replace `YOUR_PRODUCT_ID` with the numeric ID from a Shopify Admin product
@@ -131,6 +138,13 @@ An idle run makes no API calls. A failed or waiting job returns code 1.
 For a database error, check both rows and preview the product before
 attempting any repair. An Airtable write can survive a failed commit.
 The worker does not resume running or waiting jobs.
+
+After finalization the worker writes a JSON log entry to standard error
+with the job, attempt, product, initial trigger, outcome and any failure
+reason. `retryable` indicates eligibility only. No retry is scheduled.
+For a missing field, correct the table in Airtable, then use the catalog
+preview to verify the schema and review outstanding differences. Check
+the linked attempt's `error_message` in PostgreSQL if the log is unavailable.
 
 ## Check PostgreSQL connectivity
 

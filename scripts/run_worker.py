@@ -5,6 +5,7 @@ can write to Airtable. This command neither enqueues work nor polls.
 """
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 
@@ -70,6 +71,8 @@ def main():
 
 
 if __name__ == "__main__":
+    logging.basicConfig(format="%(message)s")
+    logging.getLogger("src.vertex.sync_jobs").setLevel(logging.INFO)
     try:
         raise SystemExit(main())
     except (SQLAlchemyError, SyncAttemptError, ValueError) as error:

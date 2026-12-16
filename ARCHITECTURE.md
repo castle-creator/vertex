@@ -40,6 +40,8 @@ flowchart TD
 
 For a confirmed Airtable HTTP rejection, `error_message` includes the HTTP status and any text in the response's structured `error.type` and `error.message` fields. When those details are unavailable, the summary contains the HTTP status alone.
 
+The direct CLI and worker validate the destination before the first PATCH. They check required field names, the status choice metadata and both link targets. Other column types and the pairing of reciprocal link IDs are not verified. Vertex retains its own Airtable validation messages and replaces exact occurrences of the configured Airtable token, Shopify client secret and database URL in Airtable HTTP summaries. Treat diagnostics as private because provider messages can contain record data.
+
 ## Invariants and boundaries
 
 - A preview never writes to Shopify, Airtable, or PostgreSQL. Airtable writes require explicit `--apply`.
@@ -94,6 +96,8 @@ PostgreSQL permits one pending successor per product. A second partial unique in
 | interrupted or outcome_unknown | recovery_pending | Waits for recovery |
 
 [fail_sync_job()](src/vertex/sync_jobs.py) passes the operation and exception to [classify_sync_failure()](src/vertex/sync_attempts.py) before finalization. The operation distinguishes a read from a potentially saved write.
+
+The diagnostic lives on the linked attempt. After a successful commit, the finalizer logs a JSON event with the original trigger, product, job and attempt IDs, both statuses, retry eligibility, failed operation and reason. The worker CLI sends these events to stderr. A rollback produces no finalization event. If the process stops between commit and logging, inspect PostgreSQL for the recorded outcome.
 
 | Failure | Decision |
 | --- | --- |
