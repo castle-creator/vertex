@@ -2,7 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
+from multiprocessing import get_context
 import os
+import sys
 from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
@@ -16,6 +18,7 @@ from sqlalchemy import event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from scripts import run_worker
 from scripts.check_database import create_database_engine
 from src.vertex.models import SyncAttempt, SyncJob
 from src.vertex.sync_attempts import SyncAttemptError, finish_sync_attempt
@@ -60,6 +63,10 @@ class PostgresQueueCase(unittest.TestCase):
     def set_path(self, connection):
         connection.execute(text(f"SET LOCAL search_path TO {self.schema}"))
         connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+
+    def enqueue(self, product=PRODUCT):
+        with Session(self.worker) as session, session.begin():
+            return enqueue_sync_job(session, product, "manual")
 
     def drop_schema(self):
         with self.engine.begin() as conn:
@@ -322,10 +329,6 @@ class SyncWorkerTests(PostgresQueueCase):
         }
         return response
 
-    def enqueue(self, product=PRODUCT):
-        with Session(self.worker) as session, session.begin():
-            return enqueue_sync_job(session, product, "manual")
-
     def execute_one(self):
         return run_one_sync_job(
             self.worker, self.shopify, self.airtable, apply=True
@@ -436,3 +439,165 @@ class SyncWorkerTests(PostgresQueueCase):
             fail.assert_not_called()
         self.check_rows("running", "running")
         self.assertEqual(self.airtable.patch.call_count, 2)
+
+
+def worker_process(schema, channel):
+    """Run the CLI with a fresh engine and a controlled product PATCH."""
+    engine = create_database_engine().execution_options(
+        schema_translate_map={None: schema}
+    )
+
+    def fetch(session, gid):
+        return {
+            "id": gid, "title": "Wax", "handle": "wax", "vendor": "Shop",
+            "productType": "Wax", "status": "ACTIVE", "tags": [],
+            "updatedAt": "2026-12-14T00:00:00Z", "variants": {"nodes": []},
+        }
+
+    def write(url, *, json, timeout):
+        channel.send(json["records"][0]["fields"]["Shopify Product ID"])
+        if not channel.poll(60):
+            raise AssertionError("Timed out awaiting simulated PATCH result")
+        action = channel.recv()
+        if action == "crash":
+            os._exit(73)
+        if action == "timeout":
+            raise requests.ReadTimeout()
+        if action != "save":
+            raise AssertionError(action)
+        response = Mock(status_code=200)
+        response.json.return_value = {
+            "createdRecords": ["recParent"], "updatedRecords": [],
+            "records": [{"id": "recParent", **json["records"][0]}],
+        }
+        return response
+
+    with (
+        channel,
+        patch.object(sys, "argv", ["run_worker.py", "--apply"]),
+        patch.object(
+            run_worker, "create_database_engine", return_value=engine
+        ),
+        patch("src.vertex.sync_worker.fetch_product", fetch),
+        patch("src.vertex.sync_worker.load_airtable_destination",
+              return_value=("products", "variants", {"ACTIVE"})),
+        patch("requests.Session.request", side_effect=AssertionError),
+        patch("requests.Session.patch", side_effect=write),
+        patch("scripts.sync_catalog.sleep"),
+    ):
+        # Prime the independent connection before the parent starts a race.
+        with engine.connect():
+            pass
+        channel.send("ready")
+        if not channel.poll(60) or channel.recv() != "start":
+            raise AssertionError("Worker start signal missing")
+        code = run_worker.main()
+        channel.send("done")
+        raise SystemExit(code)
+
+
+class WorkerProcessTests(PostgresQueueCase):
+    def spawn_worker(self):
+        context = get_context("spawn")
+        parent, child = context.Pipe()
+        process = context.Process(
+            target=worker_process, args=(self.schema, child)
+        )
+        process.start()
+        child.close()
+        self.addCleanup(parent.close)
+        self.addCleanup(self.stop_worker, process)
+        return process, parent
+
+    def stop_worker(self, process):
+        if process.is_alive():
+            process.terminate()
+        process.join(10)
+        process.close()
+
+    def receive(self, worker):
+        process, channel = worker
+        self.assertTrue(channel.poll(30), f"Worker {process.pid} timed out")
+        return channel.recv()
+
+    def start_workers(self, count=1):
+        workers = [self.spawn_worker() for _ in range(count)]
+        for worker in workers:
+            self.assertEqual(self.receive(worker), "ready")
+        for _, channel in workers:
+            channel.send("start")
+        return workers
+
+    def finish(self, worker, action=None, expected=0):
+        process, channel = worker
+        if action:
+            channel.send(action)
+            if action != "crash":
+                self.assertEqual(self.receive(worker), "done")
+        process.join(30)
+        self.assertEqual(process.exitcode, expected)
+
+    def rows(self):
+        with Session(self.worker) as session:
+            return session.execute(
+                select(SyncJob.id, SyncJob.status, SyncAttempt.status)
+                .outerjoin(SyncAttempt)
+                .order_by(SyncJob.id)
+            ).all()
+
+    def test_competing_processes_claim_once(self):
+        job = self.enqueue()
+        workers = self.start_workers(2)
+        results = [self.receive(worker) for worker in workers]
+        self.assertCountEqual(results, [PRODUCT, "done"])
+        self.finish(workers[results.index("done")])
+        self.assertEqual(self.rows(), [(job, "running", "running")])
+        self.finish(workers[results.index(PRODUCT)], "save")
+        self.assertEqual(self.rows(), [(job, "succeeded", "succeeded")])
+
+    def test_successor_waits_while_other_product_runs(self):
+        first = self.enqueue()
+        a, = self.start_workers()
+        self.assertEqual(self.receive(a), PRODUCT)
+        successor = self.enqueue()
+        other = self.enqueue(PRODUCT + "4")
+        b, = self.start_workers()
+        self.assertEqual(self.receive(b), PRODUCT + "4")
+        self.assertEqual(self.rows(), [
+            (first, "running", "running"),
+            (successor, "pending", None),
+            (other, "running", "running"),
+        ])
+        self.finish(b, "save")
+        self.finish(a, "save")
+        c, = self.start_workers()
+        self.assertEqual(self.receive(c), PRODUCT)
+        self.finish(c, "save")
+        self.assertEqual(self.rows(), [
+            (job, "succeeded", "succeeded")
+            for job in (first, successor, other)
+        ])
+
+    def check_blocked_successor(
+        self, action, code, job_status, attempt_status
+    ):
+        first = self.enqueue()
+        a, = self.start_workers()
+        self.assertEqual(self.receive(a), PRODUCT)
+        successor = self.enqueue()
+        self.finish(a, action, code)
+        b, = self.start_workers()
+        self.assertEqual(self.receive(b), "done")
+        self.finish(b)
+        self.assertEqual(self.rows(), [
+            (first, job_status, attempt_status),
+            (successor, "pending", None),
+        ])
+
+    def test_crash_leaves_running_claim(self):
+        self.check_blocked_successor("crash", 73, "running", "running")
+
+    def test_unknown_patch_blocks_successor(self):
+        self.check_blocked_successor(
+            "timeout", 1, "recovery_pending", "outcome_unknown"
+        )
