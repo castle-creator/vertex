@@ -26,8 +26,9 @@ flowchart TD
     A --> S["Fetch Shopify product and all variant pages"]
     S --> P["Preview: map, compare and report"]
     S --> B["Apply: commit a running PostgreSQL attempt"]
-    B --> W["Validate status, map and upsert the product"]
-    W --> V["Use the returned Airtable ID to upsert variants"]
+    B --> M["Validate status and prepare all variant fields"]
+    M --> W["Map and upsert the product"]
+    W --> V["Attach the returned Airtable ID and upsert variants"]
     V --> R["Validate returned links and report changes"]
     R --> F["Commit the attempt outcome"]
 ```
@@ -35,6 +36,8 @@ flowchart TD
 **Preview.** The CLI groups Airtable rows by Shopify ID and compares them with the values apply would send. It reports missing records, drift, duplicate matching IDs, and extra linked variants. A preview performs reads only.
 
 **Apply.** The CLI checks the destination schema and product status before writing. It upserts the parent by Shopify product ID, then upserts the variants by Shopify variant ID in batches of up to ten. The parent record ID goes into each variant's Airtable link field. The CLI verifies the links in Airtable's responses and stops on errors. Its before-and-after report compares the initial Airtable read with the response to each write. A concurrent edit can affect what that comparison shows.
+
+**Variant validation.** Direct apply and the worker prepare every variant before the first PATCH for that product. Each node must include all six queried fields. Prices must convert to finite numbers. SKU, inventory quantity and inventory item can be null. A missing inventory item maps to an unchecked tracking flag and an empty item ID. A `ShopifyVariantError` fails the attempt with the variant position and field, without echoing source values. The worker logs `shopify_read`, fails the job without retry and releases its successor. A later remote failure can still leave partial writes.
 
 **Attempt history.** The CLI commits a `running` row after fetching the product and before applying its writes. If the insert cannot commit, apply stops before that product's first PATCH. A second PostgreSQL transaction records `succeeded`, `failed`, or `outcome_unknown`. A known failure can follow a partial write. An inconclusive PATCH response can leave the remote outcome unknown. If the process stops before finalization, the last committed state remains `running`. The schema also allows `interrupted` for a confirmed stopped attempt. An application command to mark interruptions and manage recovery is planned.
 

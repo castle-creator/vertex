@@ -94,8 +94,12 @@ The write records a PostgreSQL attempt per product and prints its ID.
 It reports created records, changed fields with their before and
 after values, and matches whose fields stayed the same. The before values
 come from the Airtable read at the start of the run. It verifies the variant
-links in Airtable's response. It reads all available variant pages before
-writing, then sends variants in Airtable batches of up to ten records.
+links in Airtable's response. Both apply and the worker read all variant
+pages and prepare every variant before writing that product. A missing
+field or invalid price stops the write. The diagnostic identifies the
+field and the variant's position, counting from 1 across pages. A null
+SKU, inventory quantity or inventory item is allowed. After the product
+write, Vertex links and sends variants in batches of up to ten records.
 
 ## Run a catalog backfill
 

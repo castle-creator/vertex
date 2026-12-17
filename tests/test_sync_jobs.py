@@ -394,6 +394,54 @@ class SyncWorkerTests(PostgresQueueCase):
         fields = child.kwargs["json"]["records"][0]["fields"]
         self.assertEqual(fields["Product"], ["recParent"])
 
+    def check_invalid_variant(self, reason):
+        job_id = self.enqueue()
+
+        def fetch(session, gid):
+            nonlocal successor
+            successor = self.enqueue()
+            return self.fetch.return_value
+
+        successor = None
+        self.fetch.side_effect = fetch
+        with self.assertLogs("src.vertex.sync_jobs", "ERROR") as logs:
+            claim, status = self.execute_one()
+        self.airtable.patch.assert_not_called()
+        self.assertEqual(status, "failed")
+        self.assertEqual(claim.job_id, job_id)
+        self.assertEqual(
+            self.check_rows("failed", "failed"),
+            (job_id, claim.attempt_id, reason),
+        )
+        event, = logs.records
+        outcome = json.loads(event.getMessage())
+        self.assertEqual(outcome["operation"], "shopify_read")
+        self.assertEqual(outcome["error_message"], reason)
+        self.assertFalse(outcome["retryable"])
+        self.assertEqual(claim_sync_job(self.worker).job_id, successor)
+
+    def test_null_price(self):
+        self.fetch.return_value["variants"]["nodes"][0]["price"] = None
+        self.check_invalid_variant(
+            "Shopify variant 1 price must be a finite number."
+        )
+
+    def test_missing_price(self):
+        del self.fetch.return_value["variants"]["nodes"][0]["price"]
+        self.check_invalid_variant("Shopify variant 1 is missing price.")
+
+    def test_nonnumeric_price_on_later_variant(self):
+        nodes = self.fetch.return_value["variants"]["nodes"]
+        nodes.append({**nodes[0], "id": "gid://shopify/ProductVariant/457",
+                      "price": "private text"})
+        self.check_invalid_variant(
+            "Shopify variant 2 price must be a finite number."
+        )
+
+    def test_missing_variant_id(self):
+        del self.fetch.return_value["variants"]["nodes"][0]["id"]
+        self.check_invalid_variant("Shopify variant 1 is missing id.")
+
     def test_failed_fetch(self):
         self.enqueue()
         self.fetch.side_effect = requests.ReadTimeout()

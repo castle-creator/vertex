@@ -16,6 +16,10 @@ class AirtableValidationError(ValueError):
     """A Vertex-authored diagnostic safe to store and show operators."""
 
 
+class ShopifyVariantError(ValueError):
+    """A safe diagnostic for invalid Shopify variant source fields."""
+
+
 class AirtableWriteOutcomeUnknown(RuntimeError):
     """A write may have reached Airtable without a conclusive response."""
 
@@ -106,7 +110,7 @@ def classify_sync_failure(operation: str, error: Exception) -> SyncFailure:
         raise ValueError("Unknown sync operation.")
     patch = operation == "airtable_patch"
     shopify = operation == "shopify_read"
-    if isinstance(error, AirtableValidationError):
+    if isinstance(error, (AirtableValidationError, ShopifyVariantError)):
         return SyncFailure("failed", str(error), False)
     if isinstance(error, AirtableWriteOutcomeUnknown):
         return SyncFailure("outcome_unknown", str(error), False)
@@ -223,7 +227,7 @@ def record_sync_attempt(engine, shopify_product_id):
         raise
     except Exception as error:
         message = type(error).__name__
-        if isinstance(error, AirtableValidationError):
+        if isinstance(error, (AirtableValidationError, ShopifyVariantError)):
             message = str(error)
         if (
             isinstance(error, requests.HTTPError)

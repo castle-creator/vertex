@@ -1,22 +1,24 @@
 """Exercise attempt boundaries with an isolated in-memory database."""
 
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import requests
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from scripts.sync_catalog import upsert
+from scripts.sync_catalog import preview_product, sync_product, upsert
 from src.vertex.models import Base, SyncAttempt
 from src.vertex.sync_attempts import (
     AirtableWriteOutcomeUnknown,
+    ShopifyVariantError,
     SyncAttemptError,
     record_sync_attempt,
 )
 
 
 SHOPIFY_PRODUCT_ID = "gid://shopify/Product/123"
+DESTINATION = ("products", "variants", {"ACTIVE"})
 
 
 class SyncAttemptTests(unittest.TestCase):
@@ -45,6 +47,94 @@ class SyncAttemptTests(unittest.TestCase):
         attempt = self.read_attempt(attempt_id)
         self.assertEqual(attempt.status, "succeeded")
         self.assertIsNotNone(attempt.finished_at)
+
+    def product_with_variant(self):
+        variant = {
+            "id": "gid://shopify/ProductVariant/1", "title": "Blue",
+            "price": "10", "sku": None, "inventoryQuantity": None,
+            "inventoryItem": None,
+        }
+        return {
+            "id": SHOPIFY_PRODUCT_ID, "title": "Wax", "handle": "wax",
+            "vendor": "Shop", "productType": "Wax", "status": "ACTIVE",
+            "tags": [], "updatedAt": "2026-12-14T00:00:00Z",
+            "variants": {"nodes": [variant]},
+        }
+
+    def test_invalid_variant_finishes_direct_attempt_before_patch(self):
+        client = Mock()
+        for key, value in (
+            ("price", None), ("price", True), ("price", "NaN"),
+            ("price", "1e999"), ("price", []), ("title", ""),
+            ("inventoryItem", ["private"]), ("inventoryQuantity", {}),
+            ("sku", []), ("inventoryItem", {"tracked": "false"}),
+            ("inventoryItem", {"id": []}),
+        ):
+            product = self.product_with_variant()
+            product["variants"]["nodes"][0][key] = value
+            with (
+                self.subTest(key=key, value=value),
+                self.assertRaises(ShopifyVariantError) as caught,
+                record_sync_attempt(self.engine, SHOPIFY_PRODUCT_ID) as uid,
+            ):
+                sync_product(client, DESTINATION, product, apply=True)
+            attempt = self.read_attempt(uid)
+            self.assertEqual(attempt.status, "failed")
+            self.assertIsNotNone(attempt.finished_at)
+            self.assertIsNone(attempt.sync_job_id)
+            self.assertEqual(attempt.error_message, str(caught.exception))
+            self.assertIn(key, attempt.error_message)
+            client.patch.assert_not_called()
+
+    def test_direct_apply_and_preview_use_the_same_parent_link(self):
+        product = self.product_with_variant()
+        nodes = product["variants"]["nodes"]
+        nodes.append({
+            **nodes[0], "id": "gid://shopify/ProductVariant/2",
+            "price": "12.50", "inventoryQuantity": 0,
+            "inventoryItem": {"tracked": True, "id": "item2"},
+        })
+        parent_id = "recNewParent"
+        client = Mock()
+        with (
+            patch("scripts.sync_catalog.sleep"),
+            patch("scripts.sync_catalog.upsert") as upsert_rows,
+            record_sync_attempt(self.engine, SHOPIFY_PRODUCT_ID) as uid,
+        ):
+            def save(session, url, key, rows, **kwargs):
+                if url == "products":
+                    return [{"id": parent_id, "fields": rows[0]}]
+                return [{"id": str(i), "fields": fields}
+                        for i, fields in enumerate(rows)]
+
+            upsert_rows.side_effect = save
+            sync_product(client, DESTINATION, product)
+            upsert_rows.assert_not_called()
+            sync_product(client, DESTINATION, product, apply=True)
+            parent, children = upsert_rows.call_args_list
+            first, second = children.args[3]
+            self.assertEqual(first["Product"], [parent_id])
+            self.assertEqual(second["Product"], [parent_id])
+            self.assertIsNone(first["SKU"])
+            self.assertIsNone(first["Available Quantity"])
+            self.assertIsNone(first["Shopify Inventory Item ID"])
+            self.assertFalse(first["Inventory Tracked"])
+            self.assertTrue(second["Inventory Tracked"])
+            self.assertEqual(second["Price"], 12.5)
+            products = {SHOPIFY_PRODUCT_ID: [{
+                "id": parent_id, "fields": parent.args[3][0],
+            }]}
+            variants = {
+                row["Shopify Variant ID"]: [{"fields": row, "id": str(i)}]
+                for i, row in enumerate(children.args[3])
+            }
+            upsert_rows.reset_mock()
+            self.assertEqual(
+                preview_product(product, products, variants),
+                ("UP TO DATE", []),
+            )
+            upsert_rows.assert_not_called()
+        self.assertEqual(self.read_attempt(uid).status, "succeeded")
 
     def test_database_error_prevents_write_body_from_running(self):
         """Failure to start the attempt blocks write work."""

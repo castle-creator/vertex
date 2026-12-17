@@ -10,7 +10,9 @@ from sqlalchemy import Engine
 from scripts.sync_catalog import (
     fetch_product, load_airtable_destination, sync_product,
 )
-from src.vertex.sync_attempts import AirtableWriteOutcomeUnknown
+from src.vertex.sync_attempts import (
+    AirtableWriteOutcomeUnknown, ShopifyVariantError,
+)
 from src.vertex.sync_jobs import (
     JobClaim, claim_sync_job, fail_sync_job, finish_sync_job,
 )
@@ -74,6 +76,9 @@ def run_one_sync_job(
         destination = load_airtable_destination(airtable)
         operation = "airtable_patch"
         sync_product(airtable, destination, product, apply=True)
+    except ShopifyVariantError as error:
+        # Mapping rejected the Shopify data before any PATCH.
+        status = fail_sync_job(engine, claim, "shopify_read", error)
     except (
         requests.RequestException, AirtableWriteOutcomeUnknown,
         KeyError, ValueError,

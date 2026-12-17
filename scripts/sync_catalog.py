@@ -1,6 +1,7 @@
 """Mirror Shopify products and their variants into Airtable."""
 
 import argparse
+import math
 import os
 import sys
 from contextlib import ExitStack
@@ -22,6 +23,7 @@ from src.vertex.sync_attempts import (
     AirtableValidationError,
     AirtableWriteOutcomeUnknown,
     ShopifyGraphQLError,
+    ShopifyVariantError,
     SyncAttemptError,
     classify_sync_failure,
     record_sync_attempt,
@@ -465,23 +467,68 @@ def map_product_fields(product):
     }
 
 
-def map_variant_fields(variant, parent_id):
-    """Build the Airtable field values for a linked Shopify variant.
+def map_variant_fields(variant, position):
+    """Prepare variant fields without the Airtable parent link.
 
     Args:
-        variant (dict): Shopify variant node including inventoryItem.
-        parent_id (str): Airtable record ID of the parent product.
+        variant (dict): Shopify node with id, title, sku, price,
+            inventoryQuantity and a nullable inventoryItem object.
+        position (int): One-based position across all variant pages.
+
+    Returns:
+        dict: New Airtable fields ready for a Product link.
+
+    Raises:
+        ShopifyVariantError: A required field is missing or invalid.
     """
-    inventory_item = variant["inventoryItem"] or {}
+    label = f"Shopify variant {position}"
+    if not isinstance(variant, dict):
+        raise ShopifyVariantError(f"{label} must be an object.")
+    for key in ("id", "title", "sku", "price", "inventoryQuantity",
+                "inventoryItem"):
+        if key not in variant:
+            raise ShopifyVariantError(f"{label} is missing {key}.")
+    for key in ("id", "title"):
+        if not isinstance(variant[key], str) or not variant[key].strip():
+            raise ShopifyVariantError(f"{label} has invalid {key}.")
+
+    raw_price = variant["price"]
+    price_error = f"{label} price must be a finite number."
+    if type(raw_price) not in (str, int, float):
+        raise ShopifyVariantError(price_error)
+    try:
+        price = float(raw_price)
+    except (ValueError, OverflowError):
+        raise ShopifyVariantError(price_error) from None
+    if not math.isfinite(price):
+        raise ShopifyVariantError(price_error)
+
+    if variant["sku"] is not None and not isinstance(variant["sku"], str):
+        raise ShopifyVariantError(f"{label} has invalid sku.")
+    quantity = variant["inventoryQuantity"]
+    if quantity is not None and type(quantity) is not int:
+        raise ShopifyVariantError(f"{label} has invalid inventoryQuantity.")
+    inventory_item = variant["inventoryItem"]
+    if inventory_item is None:
+        inventory_item = {}
+    if not isinstance(inventory_item, dict):
+        raise ShopifyVariantError(f"{label} has invalid inventoryItem.")
+    item_id = inventory_item.get("id")
+    if item_id is not None and not isinstance(item_id, str):
+        raise ShopifyVariantError(f"{label} has invalid inventoryItem.id.")
+    tracked = inventory_item.get("tracked", False)
+    if not isinstance(tracked, bool):
+        raise ShopifyVariantError(
+            f"{label} has invalid inventoryItem.tracked."
+        )
     return {
         "Variant Name": variant["title"],
         "Shopify Variant ID": variant["id"],
-        "Product": [parent_id],
         "SKU": variant["sku"],
-        "Price": float(variant["price"]),
-        "Available Quantity": variant["inventoryQuantity"],
-        "Inventory Tracked": inventory_item.get("tracked", False),
-        "Shopify Inventory Item ID": inventory_item.get("id"),
+        "Price": price,
+        "Available Quantity": quantity,
+        "Inventory Tracked": tracked,
+        "Shopify Inventory Item ID": item_id,
     }
 
 
@@ -653,7 +700,7 @@ def preview_product(
         details.append(f"Product fields: {', '.join(changes)}")
 
     current_variant_row_ids = set()
-    for variant in shopify_variants:
+    for position, variant in enumerate(shopify_variants, 1):
         matching_variant_rows = airtable_variants_by_shopify_id.get(
             variant["id"], []
         )
@@ -663,7 +710,8 @@ def preview_product(
             continue
         airtable_variant_row = matching_variant_rows[0]
         current_variant_row_ids.add(airtable_variant_row["id"])
-        expected = map_variant_fields(variant, airtable_product_row["id"])
+        expected = map_variant_fields(variant, position)
+        expected["Product"] = [airtable_product_row["id"]]
         changes = changed_fields(expected, airtable_variant_row["fields"])
         if changes:
             details.append(f"Variant {label}: {', '.join(changes)}")
@@ -687,7 +735,7 @@ def sync_product(
     apply=False,
     airtable_before_by_id=None,
 ):
-    """Validate product status and optionally upsert linked Airtable rows.
+    """Check status and prepare all variants before applying writes.
 
     The parent can remain saved if a later variant write fails.
 
@@ -699,6 +747,9 @@ def sync_product(
         apply (bool): Send writes after validating the product status.
         airtable_before_by_id (dict[str, dict] | None): Airtable record
             ID to initial field values, or None to omit change reporting.
+
+    Raises:
+        ShopifyVariantError: Invalid variant data blocked the apply.
     """
     products_url, variants_url, statuses = destination
     variants = shopify_product["variants"]["nodes"]
@@ -713,7 +764,11 @@ def sync_product(
     if not apply:
         return
 
-    # Save the parent first to get the Airtable ID needed for the links.
+    # A local mapping error must not leave a saved parent.
+    variant_fields = [
+        map_variant_fields(variant, position)
+        for position, variant in enumerate(variants, 1)
+    ]
     product_record, = upsert(
         airtable,
         products_url,
@@ -725,9 +780,8 @@ def sync_product(
     parent_id = product_record["id"]
 
     # A linked-record field takes a list even for a single parent.
-    variant_fields = [
-        map_variant_fields(variant, parent_id) for variant in variants
-    ]
+    for fields in variant_fields:
+        fields["Product"] = [parent_id]
     if variant_fields:
         records = []
 
